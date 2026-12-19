@@ -17,6 +17,7 @@ import json
 import os
 import shutil
 import subprocess
+import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -35,6 +36,8 @@ AppsFolderFn = Callable[[], dict[str, str] | None]
 WindowInfo = tuple[int, str, str]  # (hwnd, process_stem_lower, title)
 EnumWindowsFn = Callable[[], list[WindowInfo]]
 PostCloseFn = Callable[[int], bool]
+TrashFn = Callable[[Path, int], bool]
+KnownFolderFn = Callable[[str], Path | None]
 
 NOT_IMPLEMENTED = "NOT_IMPLEMENTED"
 
@@ -43,6 +46,22 @@ _DETACHED_FLAGS: int = _NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROU
 
 _WM_CLOSE = 0x0010
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+_FO_DELETE = 0x0003
+_FOF_SILENT = 0x0004
+_FOF_NOCONFIRMATION = 0x0010
+_FOF_ALLOWUNDO = 0x0040
+_FOF_NOERRORUI = 0x0400
+_FOF_TRASH_FLAGS = _FOF_ALLOWUNDO | _FOF_NOCONFIRMATION | _FOF_NOERRORUI | _FOF_SILENT
+
+_KNOWN_FOLDER_GUIDS: dict[str, str] = {
+    "desktop": "{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}",
+    "documents": "{FDD39AD0-238F-46AF-ADB4-6C85480369C7}",
+    "downloads": "{374DE290-123F-4565-9164-39C4925E467B}",
+    "music": "{4BD8D571-6D19-48D3-BE97-422220080E43}",
+    "pictures": "{33E28130-4E1E-4676-835A-98395C3BC3BB}",
+    "videos": "{18989B1D-99B5-455B-841C-AB7C74E4DDFC}",
+}
 
 _APP_ALIASES: dict[str, tuple[str, ...]] = {
     "chrome": ("chrome", "google chrome"),
@@ -375,6 +394,73 @@ def _default_post_close(hwnd: int) -> bool:
         return False
 
 
+class _SHFILEOPSTRUCTW(ctypes.Structure):
+    if ctypes.sizeof(ctypes.c_void_p) == 4:
+        _pack_ = 1
+    _fields_ = [
+        ("hwnd", ctypes.c_void_p),
+        ("wFunc", ctypes.c_uint),
+        ("pFrom", ctypes.c_void_p),
+        ("pTo", ctypes.c_void_p),
+        ("fFlags", ctypes.c_uint16),
+        ("fAnyOperationsAborted", ctypes.c_int),
+        ("hNameMappings", ctypes.c_void_p),
+        ("lpszProgressTitle", ctypes.c_void_p),
+    ]
+
+
+def _default_move_to_trash(path: Path, flags: int) -> bool:
+    """Move a file/folder to the Windows Recycle Bin via SHFileOperationW + FOF_ALLOWUNDO."""
+    if not (flags & _FOF_ALLOWUNDO):
+        raise ValueError("FOF_ALLOWUNDO is required so files are never permanently deleted")
+    try:
+        shell32 = ctypes.windll.shell32  # type: ignore[attr-defined]
+    except AttributeError:
+        return False
+    # SHFileOperationW requires a double-NUL-terminated string buffer.
+    buf = ctypes.create_unicode_buffer(f"{path.resolve()}\0\0")
+    op = _SHFILEOPSTRUCTW(
+        hwnd=None,
+        wFunc=_FO_DELETE,
+        pFrom=ctypes.addressof(buf),
+        pTo=None,
+        fFlags=flags,
+        fAnyOperationsAborted=0,
+        hNameMappings=None,
+        lpszProgressTitle=None,
+    )
+    ret = shell32.SHFileOperationW(ctypes.byref(op))
+    return ret == 0 and not op.fAnyOperationsAborted
+
+
+def _default_known_folder(guid_str: str) -> Path | None:
+    """Resolve a Windows Known Folder GUID via SHGetKnownFolderPath (supports OneDrive)."""
+    try:
+        shell32 = ctypes.windll.shell32  # type: ignore[attr-defined]
+        ole32 = ctypes.windll.ole32  # type: ignore[attr-defined]
+    except AttributeError:
+        return None
+    guid_bytes = (ctypes.c_byte * 16).from_buffer_copy(uuid.UUID(guid_str).bytes_le)
+    path_ptr = ctypes.c_void_p()
+    shell32.SHGetKnownFolderPath.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+    ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    ole32.CoTaskMemFree.restype = None
+    hr = shell32.SHGetKnownFolderPath(ctypes.byref(guid_bytes), 0, None, ctypes.byref(path_ptr))
+    if hr != 0 or not path_ptr.value:
+        return None
+    try:
+        value = ctypes.wstring_at(path_ptr.value)
+        return Path(value) if value else None
+    finally:
+        ole32.CoTaskMemFree(path_ptr)
+
+
 def _ok(cp: subprocess.CompletedProcess | None) -> bool:
     return cp is not None and cp.returncode == 0
 
@@ -396,6 +482,8 @@ class WindowsPlatform(Platform):
         apps_folder: AppsFolderFn = _default_apps_folder,
         enum_windows: EnumWindowsFn = _default_enum_windows,
         post_close: PostCloseFn = _default_post_close,
+        trash_fn: TrashFn = _default_move_to_trash,
+        known_folder_fn: KnownFolderFn = _default_known_folder,
     ) -> None:
         self._run = runner
         self._spawn = spawner
@@ -409,6 +497,8 @@ class WindowsPlatform(Platform):
         self._apps_folder = apps_folder
         self._enum_windows = enum_windows
         self._post_close = post_close
+        self._trash_fn = trash_fn
+        self._known_folder_fn = known_folder_fn
 
     # ---- apps -----------------------------------------------------------
     def _candidate_tokens(self, app_id: str) -> tuple[str, ...]:
@@ -652,20 +742,47 @@ class WindowsPlatform(Platform):
 
     # ---- files & web ----------------------------------------------------
     def open_path(self, path: Path) -> ActionResult:
-        """os.startfile."""
-        return _todo()
+        """Open a file or folder with the default app via os.startfile."""
+        p = Path(path)
+        if not p.exists():
+            return ActionResult.fail(f"{p.name} doesn't exist")
+        try:
+            self._startfile(str(p))
+            return ActionResult.success(f"Opening {p.name}")
+        except OSError:
+            return ActionResult.fail("I couldn't open it")
 
     def open_url(self, url: str) -> ActionResult:
-        """os.startfile / webbrowser; only http(s) URLs."""
-        return _todo()
+        """Open an http(s) URL in the default browser via os.startfile."""
+        if not url.lower().startswith(("http://", "https://")):
+            return ActionResult.fail("Only web links can be opened")
+        try:
+            self._startfile(url)
+            return ActionResult.success("Opening in your browser")
+        except OSError:
+            return ActionResult.fail("I couldn't open the browser")
 
     def move_to_trash(self, path: Path) -> ActionResult:
-        """IFileOperation / SHFileOperationW with FOF_ALLOWUNDO (Recycle Bin)."""
-        return _todo()
+        """Move to the Recycle Bin via SHFileOperationW + FOF_ALLOWUNDO (never permanent delete)."""
+        p = Path(path)
+        if not p.exists():
+            return ActionResult.fail(f"{p.name} doesn't exist")
+        try:
+            ok = self._trash_fn(p.resolve(), _FOF_TRASH_FLAGS)
+        except OSError:
+            ok = False
+        if ok:
+            return ActionResult.success(f"Moved {p.name} to Trash")
+        return ActionResult.fail(f"I couldn't move {p.name} to Trash")
 
     def known_folders(self) -> dict[str, Path]:
-        """SHGetKnownFolderPath (handles OneDrive-redirected folders)."""
-        return {"home": Path.home()}
+        """Resolve canonical user folders via SHGetKnownFolderPath (incl. OneDrive redirection)."""
+        home = Path.home()
+        folders: dict[str, Path] = {"home": home}
+        for key, guid in _KNOWN_FOLDER_GUIDS.items():
+            resolved = self._known_folder_fn(guid)
+            folders[key] = resolved if resolved is not None else home / key.title()
+        return folders
 
     # ---- power & session ------------------------------------------------
     def power(self, action: PowerAction) -> ActionResult:

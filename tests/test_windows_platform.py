@@ -12,9 +12,12 @@ import pytest
 from vela.platform import MediaKey
 from vela.platform.windows import (
     _FALLBACK_MEDIA_HANDLE,
+    _FOF_ALLOWUNDO,
     _GSMTC_PREAMBLE,
+    _KNOWN_FOLDER_GUIDS,
     _VK_MEDIA,
     WindowsPlatform,
+    _default_move_to_trash,
     _default_runner,
     _default_spawner,
     _ok,
@@ -114,6 +117,9 @@ def make(
     apps_folder: dict[str, str] | None = None,
     windows: list[tuple[int, str, str]] | None = None,
     closed_hwnds: list[int] | None = None,
+    trash_log: list[tuple[Path, int]] | None = None,
+    trash_ok: bool = True,
+    known_folder_map: dict[str, Path] | None = None,
 ):
     rec = Recorder(responses)
     ep = audio if audio is not None else FakeAudioEndpoint()
@@ -123,6 +129,8 @@ def make(
     menu_dirs = start_menu_dirs if start_menu_dirs is not None else []
     win_list = windows if windows is not None else []
     closed = closed_hwnds if closed_hwnds is not None else []
+    trashed = trash_log if trash_log is not None else []
+    kf_map = known_folder_map or {}
 
     def send_vk(vk: int) -> bool:
         sent_vks.append(vk)
@@ -134,6 +142,10 @@ def make(
     def post_close(hwnd: int) -> bool:
         closed.append(hwnd)
         return True
+
+    def trash_fn(path: Path, flags: int) -> bool:
+        trashed.append((path, flags))
+        return trash_ok
 
     plat = WindowsPlatform(
         runner=rec.run,
@@ -148,6 +160,8 @@ def make(
         apps_folder=lambda: apps_folder,
         enum_windows=lambda: win_list,
         post_close=post_close,
+        trash_fn=trash_fn,
+        known_folder_fn=lambda guid: kf_map.get(guid),
     )
     return plat, rec
 
@@ -470,6 +484,81 @@ def test_list_installed_apps_merges_start_menu_and_store_apps(tmp_path: Path):
     assert "Uninstall Chrome" not in apps
 
 
+def test_open_path_uses_startfile_and_checks_exists(tmp_path: Path):
+    f = tmp_path / "notes.txt"
+    f.write_text("hello", encoding="utf-8")
+    started: list[str] = []
+    plat, _ = make(startfile_log=started)
+
+    assert plat.open_path(f).ok
+    assert started == [str(f)]
+
+    started.clear()
+    assert not plat.open_path(tmp_path / "missing.txt").ok
+    assert started == []
+
+
+def test_open_url_allows_http_https_only():
+    started: list[str] = []
+    plat, _ = make(startfile_log=started)
+
+    assert plat.open_url("https://example.com").ok
+    assert plat.open_url("http://example.com/a").ok
+    assert started == ["https://example.com", "http://example.com/a"]
+
+    started.clear()
+    for bad in ("file:///C:/Windows/win.ini", "javascript:alert(1)", "cmd.exe", "ftp://host/x"):
+        assert not plat.open_url(bad).ok
+    assert started == []
+
+
+def test_move_to_trash_uses_fof_allowundo_never_permanent_delete(tmp_path: Path):
+    f = tmp_path / "draft.txt"
+    f.write_text("x", encoding="utf-8")
+    trashed: list[tuple[Path, int]] = []
+    plat, _ = make(trash_log=trashed)
+
+    res = plat.move_to_trash(f)
+    assert res.ok
+    assert len(trashed) == 1
+    assert trashed[0][0] == f.resolve()
+    assert trashed[0][1] & _FOF_ALLOWUNDO
+
+    # Missing file never invokes trash_fn
+    trashed.clear()
+    assert not plat.move_to_trash(tmp_path / "nope.txt").ok
+    assert trashed == []
+
+    # Default helper refuses calls without FOF_ALLOWUNDO
+    with pytest.raises(ValueError, match="FOF_ALLOWUNDO"):
+        _default_move_to_trash(f, 0)
+
+
+def test_known_folders_respects_onedrive_redirection_and_fallbacks():
+    onedrive_docs = Path(r"C:\Users\Test\OneDrive\Documents")
+    onedrive_desk = Path(r"C:\Users\Test\OneDrive\Desktop")
+    plat, _ = make(
+        known_folder_map={
+            _KNOWN_FOLDER_GUIDS["documents"]: onedrive_docs,
+            _KNOWN_FOLDER_GUIDS["desktop"]: onedrive_desk,
+        }
+    )
+    folders = plat.known_folders()
+    assert folders["home"] == Path.home()
+    assert folders["documents"] == onedrive_docs
+    assert folders["desktop"] == onedrive_desk
+    assert folders["downloads"] == Path.home() / "Downloads"
+    assert set(folders) == {
+        "home",
+        "desktop",
+        "documents",
+        "downloads",
+        "music",
+        "pictures",
+        "videos",
+    }
+
+
 @pytest.mark.live
 def test_live_default_runner_executes_hidden_python():
     cp = _default_runner([sys.executable, "-c", "print('vela-ok')"], 5.0)
@@ -497,3 +586,12 @@ def test_live_list_installed_apps_finds_standard_windows_apps():
     assert len(apps) > 0
     lower_names = {k.lower() for k in apps}
     assert "calculator" in lower_names or "notepad" in lower_names
+
+
+@pytest.mark.live
+def test_live_known_folders_resolves_real_windows_paths():
+    folders = WindowsPlatform().known_folders()
+    expected = {"home", "desktop", "documents", "downloads", "music", "pictures", "videos"}
+    assert expected.issubset(folders.keys())
+    assert folders["home"].is_dir()
+    assert folders["documents"].is_dir()
