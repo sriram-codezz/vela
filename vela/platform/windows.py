@@ -21,6 +21,7 @@ import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
+from xml.sax.saxutils import escape as _xml_escape
 
 from .base import ActionResult, MediaKey, Platform, PowerAction, Priority
 
@@ -41,8 +42,8 @@ KnownFolderFn = Callable[[str], Path | None]
 BoolActionFn = Callable[[], bool]
 DesktopNameFn = Callable[[], str | None]
 BrightnessFn = Callable[[int], bool | None]
-
-NOT_IMPLEMENTED = "NOT_IMPLEMENTED"
+PriorityClassFn = Callable[[int], bool]
+NotifierFn = Callable[[str, str], bool]
 
 _NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _DETACHED_FLAGS: int = _NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -51,6 +52,14 @@ _WM_CLOSE = 0x0010
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _DESKTOP_READOBJECTS = 0x0001
 _UOI_NAME = 2
+
+_BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+_ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000
+_PRIORITY_CLASSES: dict[Priority, int] = {
+    Priority.BACKGROUND: _BELOW_NORMAL_PRIORITY_CLASS,
+    Priority.ACTIVE: _ABOVE_NORMAL_PRIORITY_CLASS,
+}
+_TOAST_APP_ID = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
 
 _FO_DELETE = 0x0003
 _FOF_SILENT = 0x0004
@@ -224,10 +233,6 @@ def _default_media_backend() -> Any | None:
         except ImportError:
             continue
     return None
-
-
-def _todo() -> ActionResult:
-    return ActionResult.fail(NOT_IMPLEMENTED)
 
 
 def _default_audio_endpoint() -> Any | None:
@@ -547,6 +552,86 @@ def _wmi_brightness_script(percent: int) -> str:
     )
 
 
+def _default_set_priority_class(priority_class: int) -> bool:
+    """Set current process priority class (only BELOW_NORMAL or ABOVE_NORMAL allowed)."""
+    if priority_class not in (_BELOW_NORMAL_PRIORITY_CLASS, _ABOVE_NORMAL_PRIORITY_CLASS):
+        raise ValueError(f"Disallowed priority class: {priority_class:#x}")
+    try:
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.SetPriorityClass.restype = ctypes.c_bool
+        return bool(kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), priority_class))
+    except (AttributeError, OSError):
+        return False
+
+
+def _toast_xml(title: str, body: str) -> str:
+    safe_title = _xml_escape(title)
+    safe_body = _xml_escape(body)
+    return (
+        '<toast><visual><binding template="ToastGeneric">'
+        f"<text>{safe_title}</text><text>{safe_body}</text>"
+        "</binding></visual></toast>"
+    )
+
+
+def _default_winrt_notify(title: str, body: str) -> bool:
+    """Show a Windows toast notification via Python winrt/winsdk if installed."""
+    for prefix in ("winrt", "winsdk"):
+        try:
+            dom = __import__(f"{prefix}.windows.data.xml.dom", fromlist=["XmlDocument"])
+            notif = __import__(
+                f"{prefix}.windows.ui.notifications",
+                fromlist=["ToastNotification", "ToastNotificationManager"],
+            )
+        except ImportError:
+            continue
+        try:
+            xml_doc = dom.XmlDocument()
+            xml_doc.load_xml(_toast_xml(title, body))
+            toast = notif.ToastNotification(xml_doc)
+            notifier = notif.ToastNotificationManager.create_toast_notifier(_TOAST_APP_ID)
+            notifier.show(toast)
+            return True
+        except Exception:
+            return False
+    return False
+
+
+def _toast_script(title: str, body: str) -> str:
+    xml_b64 = base64.b64encode(_toast_xml(title, body).encode("utf-8")).decode("ascii")
+    title_b64 = base64.b64encode(title.encode("utf-8")).decode("ascii")
+    body_b64 = base64.b64encode(body.encode("utf-8")).decode("ascii")
+    return (
+        "$ErrorActionPreference = 'Stop'\n"
+        f"$xmlText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{xml_b64}'))\n"
+        "try {\n"
+        "    $null = [Windows.UI.Notifications.ToastNotificationManager, "
+        "Windows.UI.Notifications, ContentType=WindowsRuntime]\n"
+        "    $null = [Windows.Data.Xml.Dom.XmlDocument, "
+        "Windows.Data.Xml.Dom.XmlDocument, ContentType=WindowsRuntime]\n"
+        "    $doc = New-Object Windows.Data.Xml.Dom.XmlDocument\n"
+        "    $doc.LoadXml($xmlText)\n"
+        "    $toast = [Windows.UI.Notifications.ToastNotification]::new($doc)\n"
+        f"    $mgr = [Windows.UI.Notifications.ToastNotificationManager]"
+        f"::CreateToastNotifier('{_TOAST_APP_ID}')\n"
+        "    $mgr.Show($toast)\n"
+        "} catch {\n"
+        "    Add-Type -AssemblyName System.Windows.Forms\n"
+        "    Add-Type -AssemblyName System.Drawing\n"
+        f"    $t = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{title_b64}'))\n"
+        f"    $b = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{body_b64}'))\n"
+        "    $n = New-Object System.Windows.Forms.NotifyIcon\n"
+        "    $n.Icon = [System.Drawing.SystemIcons]::Information\n"
+        "    $n.Visible = $true\n"
+        "    $n.ShowBalloonTip(4000, $t, $b, [System.Windows.Forms.ToolTipIcon]::Info)\n"
+        "    Start-Sleep -Milliseconds 4200\n"
+        "    $n.Dispose()\n"
+        "}\n"
+    )
+
+
 def _ok(cp: subprocess.CompletedProcess | None) -> bool:
     return cp is not None and cp.returncode == 0
 
@@ -574,6 +659,8 @@ class WindowsPlatform(Platform):
         sleep_fn: BoolActionFn = _default_suspend,
         input_desktop_name: DesktopNameFn = _default_input_desktop_name,
         brightness_fn: BrightnessFn = _default_wmi_brightness,
+        set_priority_class: PriorityClassFn = _default_set_priority_class,
+        notifier: NotifierFn = _default_winrt_notify,
     ) -> None:
         self._run = runner
         self._spawn = spawner
@@ -593,6 +680,8 @@ class WindowsPlatform(Platform):
         self._sleep_fn = sleep_fn
         self._input_desktop_name = input_desktop_name
         self._brightness_fn = brightness_fn
+        self._set_priority_class = set_priority_class
+        self._notifier = notifier
 
     # ---- apps -----------------------------------------------------------
     def _candidate_tokens(self, app_id: str) -> tuple[str, ...]:
@@ -914,9 +1003,14 @@ class WindowsPlatform(Platform):
 
     # ---- process --------------------------------------------------------
     def set_self_priority(self, priority: Priority) -> None:
-        """SetPriorityClass: BELOW_NORMAL when idle, ABOVE_NORMAL when active."""
-        return None
+        """Set process priority: BELOW_NORMAL when BACKGROUND, ABOVE_NORMAL when ACTIVE."""
+        self._set_priority_class(_PRIORITY_CLASSES[priority])
 
     def notify(self, title: str, body: str) -> None:
-        """Toast notification (winrt) or tray balloon."""
-        return None
+        """Show a desktop toast (WinRT in-process or hidden PowerShell toast/balloon fallback)."""
+        try:
+            if self._notifier(title, body):
+                return
+        except Exception:
+            pass
+        self._spawn(_ps_encoded(_toast_script(title, body)))

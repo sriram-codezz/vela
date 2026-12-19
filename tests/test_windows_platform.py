@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import subprocess
 import sys
@@ -9,8 +10,10 @@ from pathlib import Path
 
 import pytest
 
-from vela.platform import MediaKey, PowerAction
+from vela.platform import MediaKey, PowerAction, Priority
 from vela.platform.windows import (
+    _ABOVE_NORMAL_PRIORITY_CLASS,
+    _BELOW_NORMAL_PRIORITY_CLASS,
     _FALLBACK_MEDIA_HANDLE,
     _FOF_ALLOWUNDO,
     _GSMTC_PREAMBLE,
@@ -19,9 +22,11 @@ from vela.platform.windows import (
     WindowsPlatform,
     _default_move_to_trash,
     _default_runner,
+    _default_set_priority_class,
     _default_spawner,
     _ok,
     _ps_encoded,
+    _toast_xml,
 )
 
 pytestmark = [
@@ -127,6 +132,9 @@ def make(
     desktop_name: str | None = "Default",
     brightness_log: list[int] | None = None,
     brightness_result: bool | None = True,
+    priority_log: list[int] | None = None,
+    notify_log: list[tuple[str, str]] | None = None,
+    notifier_ok: bool = False,
 ):
     rec = Recorder(responses)
     ep = audio if audio is not None else FakeAudioEndpoint()
@@ -141,6 +149,8 @@ def make(
     locks = lock_log if lock_log is not None else []
     sleeps = sleep_log if sleep_log is not None else []
     brights = brightness_log if brightness_log is not None else []
+    priorities = priority_log if priority_log is not None else []
+    notifs = notify_log if notify_log is not None else []
 
     def send_vk(vk: int) -> bool:
         sent_vks.append(vk)
@@ -169,6 +179,14 @@ def make(
         brights.append(percent)
         return brightness_result
 
+    def set_priority_class(cls: int) -> bool:
+        priorities.append(cls)
+        return True
+
+    def notifier(title: str, body: str) -> bool:
+        notifs.append((title, body))
+        return notifier_ok
+
     plat = WindowsPlatform(
         runner=rec.run,
         spawner=rec.spawn,
@@ -188,6 +206,8 @@ def make(
         sleep_fn=sleep_fn,
         input_desktop_name=lambda: desktop_name,
         brightness_fn=brightness_fn,
+        set_priority_class=set_priority_class,
+        notifier=notifier,
     )
     return plat, rec
 
@@ -656,6 +676,43 @@ def test_set_brightness_clamps_and_fails_gracefully_on_desktop():
     assert not plat_ps_fail.set_brightness(70).ok
 
 
+def test_set_self_priority_uses_below_and_above_normal_only():
+    classes: list[int] = []
+    plat, _ = make(priority_log=classes)
+
+    plat.set_self_priority(Priority.BACKGROUND)
+    plat.set_self_priority(Priority.ACTIVE)
+    assert classes == [_BELOW_NORMAL_PRIORITY_CLASS, _ABOVE_NORMAL_PRIORITY_CLASS]
+
+    # Never allows HIGH (0x80) or REALTIME (0x100)
+    with pytest.raises(ValueError, match="Disallowed priority class"):
+        _default_set_priority_class(0x00000080)
+    with pytest.raises(ValueError, match="Disallowed priority class"):
+        _default_set_priority_class(0x00000100)
+
+
+def test_notify_prefers_winrt_and_falls_back_to_hidden_powershell():
+    notifs: list[tuple[str, str]] = []
+    plat_winrt, rec_winrt = make(notify_log=notifs, notifier_ok=True)
+    plat_winrt.notify("Vela", "Volume 50 percent")
+    assert notifs == [("Vela", "Volume 50 percent")]
+    assert rec_winrt.spawned == []
+
+    # Fallback spawns hidden PowerShell toast/balloon with EncodedCommand
+    notifs2: list[tuple[str, str]] = []
+    plat_ps, rec_ps = make(notify_log=notifs2, notifier_ok=False)
+    plat_ps.notify("Vela <Test>", "A & B")
+    assert notifs2 == [("Vela <Test>", "A & B")]
+    assert len(rec_ps.spawned) == 1
+    assert rec_ps.spawned[0][0] == "powershell"
+    assert "-EncodedCommand" in rec_ps.spawned[0]
+
+    # XML escaping prevents malformed toast payloads
+    xml = _toast_xml("A <B>", "C & D")
+    assert "A &lt;B&gt;" in xml
+    assert "C &amp; D" in xml
+
+
 @pytest.mark.live
 def test_live_default_runner_executes_hidden_python():
     cp = _default_runner([sys.executable, "-c", "print('vela-ok')"], 5.0)
@@ -699,3 +756,22 @@ def test_live_is_screen_locked_reads_active_desktop():
     locked = WindowsPlatform().is_screen_locked()
     assert isinstance(locked, bool)
     assert locked is False
+
+
+@pytest.mark.live
+def test_live_set_self_priority_switches_and_restores():
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel32.GetPriorityClass.argtypes = [ctypes.c_void_p]
+    kernel32.GetPriorityClass.restype = ctypes.c_uint32
+    kernel32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    proc = kernel32.GetCurrentProcess()
+    original = kernel32.GetPriorityClass(proc)
+    plat = WindowsPlatform()
+    try:
+        plat.set_self_priority(Priority.BACKGROUND)
+        assert kernel32.GetPriorityClass(proc) == _BELOW_NORMAL_PRIORITY_CLASS
+        plat.set_self_priority(Priority.ACTIVE)
+        assert kernel32.GetPriorityClass(proc) == _ABOVE_NORMAL_PRIORITY_CLASS
+    finally:
+        kernel32.SetPriorityClass(proc, original)
