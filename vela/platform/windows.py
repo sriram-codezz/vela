@@ -14,6 +14,7 @@ import asyncio
 import base64
 import ctypes
 import json
+import os
 import shutil
 import subprocess
 from collections.abc import Callable, Sequence
@@ -27,11 +28,33 @@ Spawner = Callable[[Sequence[str]], bool]
 AudioEndpointFactory = Callable[[], Any | None]
 MediaBackendFactory = Callable[[], Any | None]
 VkSender = Callable[[int], bool]
+StartfileFn = Callable[[str], None]
+AppPathLookup = Callable[[str], str | None]
+StartMenuDirsFn = Callable[[], list[Path]]
+AppsFolderFn = Callable[[], dict[str, str] | None]
+WindowInfo = tuple[int, str, str]  # (hwnd, process_stem_lower, title)
+EnumWindowsFn = Callable[[], list[WindowInfo]]
+PostCloseFn = Callable[[int], bool]
 
 NOT_IMPLEMENTED = "NOT_IMPLEMENTED"
 
 _NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _DETACHED_FLAGS: int = _NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
+_WM_CLOSE = 0x0010
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+_APP_ALIASES: dict[str, tuple[str, ...]] = {
+    "chrome": ("chrome", "google chrome"),
+    "firefox": ("firefox", "mozilla firefox"),
+    "calculator": ("calculator", "calc", "calculatorapp"),
+    "notepad": ("notepad",),
+}
+_WELL_KNOWN_UWP: dict[str, str] = {
+    "calculator": "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+    "calc": "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+    "notepad": "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App",
+}
 
 _VK_MEDIA: dict[MediaKey, int] = {
     MediaKey.PLAY_PAUSE: 0xB3,
@@ -239,6 +262,119 @@ def _default_spawner(args: Sequence[str]) -> bool:
         return False
 
 
+def _default_startfile(target: str) -> None:
+    os.startfile(target)  # type: ignore[attr-defined]
+
+
+def _default_start_menu_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    for env_var in ("APPDATA", "PROGRAMDATA"):
+        base = os.environ.get(env_var)
+        if base:
+            dirs.append(Path(base) / "Microsoft" / "Windows" / "Start Menu" / "Programs")
+    return dirs
+
+
+def _default_apps_folder() -> dict[str, str] | None:
+    """Enumerate shell:AppsFolder via Shell.Application COM (faster than PowerShell)."""
+    try:
+        import pythoncom
+        import win32com.client
+    except ImportError:
+        return None
+    try:
+        try:
+            pythoncom.CoInitialize()
+        except Exception:
+            pass
+        shell = win32com.client.Dispatch("Shell.Application")
+        ns = shell.NameSpace("shell:AppsFolder")
+        if ns is None:
+            return None
+        out: dict[str, str] = {}
+        for item in ns.Items():
+            name = str(item.Name or "").strip()
+            path = str(item.Path or "").strip()
+            if not name or not path:
+                continue
+            launch = f"shell:AppsFolder\\{path}" if "!" in path else path
+            out.setdefault(name, launch)
+        return out
+    except Exception:
+        return None
+
+
+def _default_app_path_lookup(app_name: str) -> str | None:
+    """Look up an executable in Windows App Paths registry (HKCU then HKLM)."""
+    try:
+        import winreg
+    except ImportError:
+        return None
+    exe = app_name if app_name.lower().endswith(".exe") else f"{app_name}.exe"
+    subkey = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe}"
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(hive, subkey) as key:
+                value, _ = winreg.QueryValueEx(key, None)
+                if isinstance(value, str):
+                    cleaned = value.strip().strip('"')
+                    if cleaned and Path(cleaned).exists():
+                        return cleaned
+        except OSError:
+            continue
+    return None
+
+
+def _default_enum_windows() -> list[WindowInfo]:
+    """Enumerate visible top-level windows as (hwnd, process_stem_lower, title)."""
+    try:
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    except AttributeError:
+        return []
+
+    windows: list[WindowInfo] = []
+    enum_proc_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+    def _cb(hwnd: int, _lparam: int) -> bool:
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        title = ""
+        if length > 0:
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value
+        pid = ctypes.c_ulong(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        proc_stem = ""
+        if pid.value:
+            handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+            if handle:
+                try:
+                    size = ctypes.c_ulong(1024)
+                    name_buf = ctypes.create_unicode_buffer(size.value)
+                    if kernel32.QueryFullProcessImageNameW(handle, 0, name_buf, ctypes.byref(size)):
+                        proc_stem = Path(name_buf.value).stem.lower()
+                finally:
+                    kernel32.CloseHandle(handle)
+        if proc_stem or title:
+            windows.append((int(hwnd), proc_stem, title))
+        return True
+
+    user32.EnumWindows(enum_proc_type(_cb), 0)
+    return windows
+
+
+def _default_post_close(hwnd: int) -> bool:
+    """Ask a window to close gracefully via WM_CLOSE (never TerminateProcess)."""
+    try:
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        return bool(user32.PostMessageW(hwnd, _WM_CLOSE, 0, 0))
+    except (AttributeError, OSError):
+        return False
+
+
 def _ok(cp: subprocess.CompletedProcess | None) -> bool:
     return cp is not None and cp.returncode == 0
 
@@ -254,6 +390,12 @@ class WindowsPlatform(Platform):
         audio_endpoint: AudioEndpointFactory = _default_audio_endpoint,
         media_backend: MediaBackendFactory = _default_media_backend,
         send_vk: VkSender = _default_send_vk,
+        startfile: StartfileFn = _default_startfile,
+        app_path_lookup: AppPathLookup = _default_app_path_lookup,
+        start_menu_dirs: StartMenuDirsFn = _default_start_menu_dirs,
+        apps_folder: AppsFolderFn = _default_apps_folder,
+        enum_windows: EnumWindowsFn = _default_enum_windows,
+        post_close: PostCloseFn = _default_post_close,
     ) -> None:
         self._run = runner
         self._spawn = spawner
@@ -261,19 +403,166 @@ class WindowsPlatform(Platform):
         self._audio_endpoint = audio_endpoint
         self._media_backend = media_backend
         self._send_vk = send_vk
+        self._startfile = startfile
+        self._app_path_lookup = app_path_lookup
+        self._start_menu_dirs = start_menu_dirs
+        self._apps_folder = apps_folder
+        self._enum_windows = enum_windows
+        self._post_close = post_close
 
     # ---- apps -----------------------------------------------------------
+    def _candidate_tokens(self, app_id: str) -> tuple[str, ...]:
+        key = app_id.strip().lower().removesuffix(".exe")
+        aliases = _APP_ALIASES.get(key, ())
+        tokens = [key, *aliases]
+        return tuple(dict.fromkeys(t for t in tokens if t))
+
+    def _find_start_menu_lnk(self, tokens: Sequence[str]) -> Path | None:
+        exact: Path | None = None
+        partial: Path | None = None
+        for d in self._start_menu_dirs():
+            if not d.is_dir():
+                continue
+            for lnk in sorted(d.rglob("*.lnk")):
+                stem = lnk.stem.lower()
+                if stem.startswith("uninstall"):
+                    continue
+                if stem in tokens:
+                    exact = lnk
+                    break
+                if partial is None and any(tok in stem for tok in tokens):
+                    partial = lnk
+            if exact is not None:
+                break
+        return exact or partial
+
+    def _start_apps_from_shell(self) -> dict[str, str]:
+        com_apps = self._apps_folder()
+        if com_apps is not None:
+            return com_apps
+        cp = self._run(_ps_encoded("Get-StartApps | ConvertTo-Json -Compress"), 10)
+        if not _ok(cp) or cp is None or not cp.stdout.strip():
+            return {}
+        try:
+            parsed = json.loads(cp.stdout)
+        except json.JSONDecodeError:
+            return {}
+        items = [parsed] if isinstance(parsed, dict) else parsed
+        if not isinstance(items, list):
+            return {}
+        out: dict[str, str] = {}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("Name") or "").strip()
+            app_id = str(item.get("AppID") or "").strip()
+            if not name or not app_id:
+                continue
+            launch = f"shell:AppsFolder\\{app_id}" if "!" in app_id else app_id
+            out.setdefault(name, launch)
+        return out
+
     def open_app(self, app_id: str) -> ActionResult:
-        """Start-menu .lnk lookup / App Paths registry / UWP AppsFolder."""
-        return _todo()
+        """Launch app via shell:AppsFolder, App Paths registry, Start Menu .lnk, or PATH."""
+        raw = app_id.strip()
+        if not raw:
+            return ActionResult.fail("No app name was given")
+
+        if raw.lower().startswith("shell:appsfolder\\"):
+            if self._spawn(["explorer.exe", raw]):
+                return ActionResult.success(f"Opening {raw}")
+            return ActionResult.fail(f"I couldn't open {raw}")
+
+        direct = Path(raw)
+        if direct.is_file():
+            if direct.suffix.lower() == ".lnk":
+                try:
+                    self._startfile(str(direct))
+                    return ActionResult.success(f"Opening {direct.stem}")
+                except OSError:
+                    return ActionResult.fail(f"I couldn't open {direct.stem}")
+            if self._spawn([str(direct)]):
+                return ActionResult.success(f"Opening {direct.stem}")
+            return ActionResult.fail(f"I couldn't open {direct.stem}")
+
+        tokens = self._candidate_tokens(raw)
+
+        # 1. App Paths registry (handles chrome, firefox, etc.)
+        for tok in tokens:
+            reg_exe = self._app_path_lookup(tok)
+            if reg_exe and self._spawn([reg_exe]):
+                return ActionResult.success(f"Opening {raw}")
+
+        # 2. Start Menu .lnk shortcuts
+        lnk = self._find_start_menu_lnk(tokens)
+        if lnk is not None:
+            try:
+                self._startfile(str(lnk))
+                return ActionResult.success(f"Opening {raw}")
+            except OSError:
+                pass
+
+        # 3. Executable on PATH (e.g. notepad, calc)
+        for tok in tokens:
+            found = self._which(tok)
+            if found and self._spawn([found]):
+                return ActionResult.success(f"Opening {raw}")
+
+        # 4. Well-known UWP apps (fast path, avoids enumerating all Store apps)
+        for tok in tokens:
+            aumid = _WELL_KNOWN_UWP.get(tok)
+            if aumid and self._spawn(["explorer.exe", f"shell:AppsFolder\\{aumid}"]):
+                return ActionResult.success(f"Opening {raw}")
+
+        # 5. Store / UWP apps via shell:AppsFolder
+        shell_apps = self._start_apps_from_shell()
+        for display, launch in shell_apps.items():
+            low_name = display.lower()
+            if low_name in tokens or any(tok in low_name for tok in tokens):
+                if launch.lower().startswith("shell:appsfolder\\"):
+                    if self._spawn(["explorer.exe", launch]):
+                        return ActionResult.success(f"Opening {raw}")
+                elif self._spawn([launch]):
+                    return ActionResult.success(f"Opening {raw}")
+
+        return ActionResult.fail(f"I couldn't find an app called {app_id}")
 
     def close_app(self, app_id: str) -> ActionResult:
-        """EnumWindows + WM_CLOSE to windows of the matching process."""
-        return _todo()
+        """Gracefully close matching windows via EnumWindows + WM_CLOSE (never TerminateProcess)."""
+        tokens = self._candidate_tokens(app_id)
+        if not tokens:
+            return ActionResult.fail("No app name was given")
+
+        matched: list[int] = []
+        for hwnd, proc_stem, title in self._enum_windows():
+            low_title = title.lower()
+            if proc_stem == "applicationframehost":
+                if any(tok in low_title for tok in tokens):
+                    matched.append(hwnd)
+            elif proc_stem and any(tok == proc_stem or tok in proc_stem for tok in tokens):
+                matched.append(hwnd)
+
+        if not matched:
+            return ActionResult.fail(f"{app_id} isn't open")
+
+        closed = sum(1 for hwnd in matched if self._post_close(hwnd))
+        if closed == 0:
+            return ActionResult.fail(f"I couldn't close {app_id}")
+        return ActionResult.success(f"Closing {app_id}", windows=closed)
 
     def list_installed_apps(self) -> dict[str, str]:
-        """Start Menu .lnk files (user + common) and shell:AppsFolder."""
-        return {}
+        """Map display name -> launch id from Start Menu .lnk files and shell:AppsFolder."""
+        apps: dict[str, str] = {}
+        for d in self._start_menu_dirs():
+            if not d.is_dir():
+                continue
+            for lnk in sorted(d.rglob("*.lnk")):
+                if lnk.stem.lower().startswith("uninstall"):
+                    continue
+                apps.setdefault(lnk.stem, str(lnk))
+        for name, launch in self._start_apps_from_shell().items():
+            apps.setdefault(name, launch)
+        return apps
 
     # ---- sound & screen -------------------------------------------------
     def get_volume(self) -> int | None:

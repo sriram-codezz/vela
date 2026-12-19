@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -106,14 +108,32 @@ def make(
     media: FakeMediaBackend | None = None,
     vk_log: list[int] | None = None,
     vk_ok: bool = True,
+    startfile_log: list[str] | None = None,
+    app_paths: dict[str, str] | None = None,
+    start_menu_dirs: list[Path] | None = None,
+    apps_folder: dict[str, str] | None = None,
+    windows: list[tuple[int, str, str]] | None = None,
+    closed_hwnds: list[int] | None = None,
 ):
     rec = Recorder(responses)
     ep = audio if audio is not None else FakeAudioEndpoint()
     sent_vks = vk_log if vk_log is not None else []
+    started = startfile_log if startfile_log is not None else []
+    reg = app_paths or {}
+    menu_dirs = start_menu_dirs if start_menu_dirs is not None else []
+    win_list = windows if windows is not None else []
+    closed = closed_hwnds if closed_hwnds is not None else []
 
     def send_vk(vk: int) -> bool:
         sent_vks.append(vk)
         return vk_ok
+
+    def startfile(target: str) -> None:
+        started.append(target)
+
+    def post_close(hwnd: int) -> bool:
+        closed.append(hwnd)
+        return True
 
     plat = WindowsPlatform(
         runner=rec.run,
@@ -122,6 +142,12 @@ def make(
         audio_endpoint=lambda: ep,
         media_backend=lambda: media,
         send_vk=send_vk,
+        startfile=startfile,
+        app_path_lookup=lambda name: reg.get(name.lower()),
+        start_menu_dirs=lambda: menu_dirs,
+        apps_folder=lambda: apps_folder,
+        enum_windows=lambda: win_list,
+        post_close=post_close,
     )
     return plat, rec
 
@@ -339,6 +365,111 @@ def test_resume_media_empty_handles_is_noop():
     assert vks == []
 
 
+def test_open_app_handles_chrome_via_app_paths():
+    chrome_exe = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+    plat, rec = make(which=lambda _n: None, app_paths={"chrome": chrome_exe})
+    res = plat.open_app("chrome")
+    assert res.ok
+    assert rec.spawned == [[chrome_exe]]
+
+
+def test_open_app_handles_firefox_via_start_menu_lnk(tmp_path: Path):
+    lnk = tmp_path / "Mozilla Firefox.lnk"
+    lnk.write_bytes(b"fake-lnk")
+    started: list[str] = []
+    plat, rec = make(
+        which=lambda _n: None,
+        startfile_log=started,
+        start_menu_dirs=[tmp_path],
+    )
+    res = plat.open_app("firefox")
+    assert res.ok
+    assert started == [str(lnk)]
+    assert rec.spawned == []
+
+
+def test_open_app_handles_calculator_uwp_via_apps_folder():
+    plat, rec = make(which=lambda _n: None)
+    res = plat.open_app("calculator")
+    assert res.ok
+    assert rec.spawned == [
+        ["explorer.exe", r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"]
+    ]
+
+
+def test_open_app_handles_store_app_from_apps_folder():
+    plat, rec = make(
+        which=lambda _n: None,
+        apps_folder={"Spotify": r"shell:AppsFolder\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"},
+    )
+    res = plat.open_app("spotify")
+    assert res.ok
+    assert rec.spawned == [
+        ["explorer.exe", r"shell:AppsFolder\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"]
+    ]
+
+
+def test_open_app_handles_notepad_via_path():
+    plat, rec = make(
+        which=lambda name: r"C:\Windows\System32\notepad.exe" if name == "notepad" else None
+    )
+    res = plat.open_app("notepad")
+    assert res.ok
+    assert rec.spawned == [[r"C:\Windows\System32\notepad.exe"]]
+
+
+def test_open_app_unknown_returns_fail():
+    plat, rec = make(responses={("powershell", "-NoProfile"): ("[]", 0)}, which=lambda _n: None)
+    res = plat.open_app("nonexistent_app_xyz")
+    assert not res.ok
+    assert rec.spawned == []
+
+
+def test_close_app_posts_wm_close_to_matching_windows_and_uwp():
+    windows = [
+        (101, "chrome", "GitHub - Google Chrome"),
+        (102, "chrome", "Docs - Google Chrome"),
+        (201, "firefox", "Mozilla Firefox"),
+        (301, "applicationframehost", "Calculator"),
+        (302, "applicationframehost", "Settings"),
+    ]
+    closed: list[int] = []
+    plat, _ = make(windows=windows, closed_hwnds=closed)
+
+    res = plat.close_app("chrome")
+    assert res.ok and res.data == {"windows": 2}
+    assert closed == [101, 102]
+
+    closed.clear()
+    res_calc = plat.close_app("calculator")
+    assert res_calc.ok and res_calc.data == {"windows": 1}
+    assert closed == [301]
+
+    closed.clear()
+    res_missing = plat.close_app("notepad")
+    assert not res_missing.ok
+    assert closed == []
+
+
+def test_list_installed_apps_merges_start_menu_and_store_apps(tmp_path: Path):
+    (tmp_path / "Google Chrome.lnk").write_bytes(b"x")
+    (tmp_path / "Uninstall Chrome.lnk").write_bytes(b"x")
+    store_json = json.dumps(
+        [
+            {"Name": "Calculator", "AppID": "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"},
+            {"Name": "Google Chrome", "AppID": "Chrome"},
+        ]
+    )
+    plat, _ = make(
+        responses={("powershell", "-NoProfile"): (store_json, 0)},
+        start_menu_dirs=[tmp_path],
+    )
+    apps = plat.list_installed_apps()
+    assert apps["Google Chrome"] == str(tmp_path / "Google Chrome.lnk")
+    assert apps["Calculator"] == r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
+    assert "Uninstall Chrome" not in apps
+
+
 @pytest.mark.live
 def test_live_default_runner_executes_hidden_python():
     cp = _default_runner([sys.executable, "-c", "print('vela-ok')"], 5.0)
@@ -358,3 +489,11 @@ def test_live_gsmtc_session_manager_reachable():
     cp = _default_runner(_ps_encoded(script), 5.0)
     assert _ok(cp)
     assert cp is not None and cp.stdout.strip().isdigit()
+
+
+@pytest.mark.live
+def test_live_list_installed_apps_finds_standard_windows_apps():
+    apps = WindowsPlatform().list_installed_apps()
+    assert len(apps) > 0
+    lower_names = {k.lower() for k in apps}
+    assert "calculator" in lower_names or "notepad" in lower_names

@@ -8,3 +8,4 @@ One line per merged PR: `date | machine | PR | what changed`.
 - 2026-12-20 | windows | #2 | `WindowsPlatform` `_run`/`_spawn`/`_which` injection with `CREATE_NO_WINDOW` + `tests/test_windows_platform.py`.
 - 2026-12-20 | windows | #3 | Windows `get_volume`, `set_volume`, `set_mute` via pycaw `IAudioEndpointVolume` + unit/live tests.
 - 2026-12-20 | windows | #4 | Windows `media_key`, `pause_media_for_listening`, `resume_media` via WinRT GSMTC with `VK_MEDIA_*` fallback + tests.
+- 2026-12-20 | windows | #5 | Windows `open_app`, `close_app` (`EnumWindows` + `WM_CLOSE`), `list_installed_apps` (Start Menu `.lnk`, App Paths, `shell:AppsFolder`) + tests.
