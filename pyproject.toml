@@ -14,6 +14,7 @@ dependencies = []
 [project.optional-dependencies]
 # Runtime extras are added phase by phase (see AGENTS.md).
 audio = ["sounddevice>=0.4.6", "numpy>=1.26"]
+speech = ["sherpa-onnx>=1.10", "onnxruntime>=1.18", "psutil>=5.9"]
 windows = ["pywin32>=306; sys_platform == 'win32'", "pycaw>=20240316; sys_platform == 'win32'"]
 dev = ["pytest>=8", "ruff>=0.5"]
 
