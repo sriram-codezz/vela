@@ -1,29 +1,82 @@
 """Windows implementation (Windows 10/11). PRIMARY TARGET.
 
-OWNED BY THE WINDOWS DEVELOPMENT MACHINE. Every method below is a stub
-that returns NOT_IMPLEMENTED; each maps to a GitHub issue labelled
-`platform:windows`. Suggested approach per method is in its docstring.
+OWNED BY THE WINDOWS DEVELOPMENT MACHINE. Every external call goes through
+injectable helpers (`self._run`, `self._spawn`, `self._which`) so unit tests
+can inject fakes without touching real OS state (same pattern as linux.py).
 
-Rules: no admin rights, no PowerShell windows flashing on screen
-(use CREATE_NO_WINDOW), every external call through `self._run` so the
-unit tests can inject a fake (same pattern as linux.py).
+Rules: no admin rights, no console windows flashing on screen
+(CREATE_NO_WINDOW), never block for more than ~2 s.
 """
 
 from __future__ import annotations
 
+import shutil
+import subprocess
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from .base import ActionResult, MediaKey, Platform, PowerAction, Priority
 
+Runner = Callable[[Sequence[str], float], subprocess.CompletedProcess | None]
+Spawner = Callable[[Sequence[str]], bool]
+
 NOT_IMPLEMENTED = "NOT_IMPLEMENTED"
+
+_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_DETACHED_FLAGS: int = _NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 
 
 def _todo() -> ActionResult:
     return ActionResult.fail(NOT_IMPLEMENTED)
 
 
+def _default_runner(args: Sequence[str], timeout: float) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(
+            list(args),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+            creationflags=_NO_WINDOW,
+        )
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _default_spawner(args: Sequence[str]) -> bool:
+    try:
+        subprocess.Popen(
+            list(args),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=_DETACHED_FLAGS,
+            close_fds=True,
+        )
+        return True
+    except (FileNotFoundError, PermissionError, OSError):
+        return False
+
+
+def _ok(cp: subprocess.CompletedProcess | None) -> bool:
+    return cp is not None and cp.returncode == 0
+
+
 class WindowsPlatform(Platform):
     name = "windows"
+
+    def __init__(
+        self,
+        runner: Runner = _default_runner,
+        spawner: Spawner = _default_spawner,
+        which: Callable[[str], str | None] = shutil.which,
+    ) -> None:
+        self._run = runner
+        self._spawn = spawner
+        self._which = which
 
     # ---- apps -----------------------------------------------------------
     def open_app(self, app_id: str) -> ActionResult:
