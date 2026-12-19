@@ -7,11 +7,16 @@ import sys
 
 import pytest
 
+from vela.platform import MediaKey
 from vela.platform.windows import (
+    _FALLBACK_MEDIA_HANDLE,
+    _GSMTC_PREAMBLE,
+    _VK_MEDIA,
     WindowsPlatform,
     _default_runner,
     _default_spawner,
     _ok,
+    _ps_encoded,
 )
 
 pytestmark = [
@@ -62,18 +67,61 @@ class FakeAudioEndpoint:
         self.muted = muted
 
 
+class FakeMediaBackend:
+    def __init__(
+        self,
+        playing: list[str] | None = None,
+        key_ok: bool = True,
+        fail: bool = False,
+    ):
+        self.playing = list(playing or [])
+        self.key_ok = key_ok
+        self.fail = fail
+        self.keys: list[MediaKey] = []
+        self.resumed: list[list[str]] = []
+
+    def media_key(self, key: MediaKey) -> bool:
+        if self.fail:
+            raise RuntimeError("winrt failed")
+        self.keys.append(key)
+        return self.key_ok
+
+    def pause_playing(self) -> list[str]:
+        if self.fail:
+            raise RuntimeError("winrt failed")
+        paused, self.playing = self.playing, []
+        return paused
+
+    def resume(self, handles) -> None:
+        if self.fail:
+            raise RuntimeError("winrt failed")
+        self.resumed.append(list(handles))
+        self.playing.extend(handles)
+
+
 def make(
     responses=None,
     which=lambda name: f"C:\\Windows\\System32\\{name}.exe",
     audio: FakeAudioEndpoint | None = None,
+    media: FakeMediaBackend | None = None,
+    vk_log: list[int] | None = None,
+    vk_ok: bool = True,
 ):
     rec = Recorder(responses)
     ep = audio if audio is not None else FakeAudioEndpoint()
+    sent_vks = vk_log if vk_log is not None else []
+
+    def send_vk(vk: int) -> bool:
+        sent_vks.append(vk)
+        return vk_ok
+
     plat = WindowsPlatform(
         runner=rec.run,
         spawner=rec.spawn,
         which=which,
         audio_endpoint=lambda: ep,
+        media_backend=lambda: media,
+        send_vk=send_vk,
     )
     return plat, rec
 
@@ -202,6 +250,95 @@ def test_set_mute_toggles_and_handles_errors():
     assert not plat_err.set_mute(True).ok
 
 
+def test_media_key_prefers_winrt_and_falls_back_to_vk():
+    media = FakeMediaBackend(key_ok=True)
+    vks: list[int] = []
+    plat, _ = make(media=media, vk_log=vks)
+    assert plat.media_key(MediaKey.NEXT).ok
+    assert media.keys == [MediaKey.NEXT]
+    assert vks == []
+
+    # When winrt is unavailable, fall back to VK_MEDIA_*
+    vks2: list[int] = []
+    plat_vk, _ = make(media=None, vk_log=vks2)
+    assert plat_vk.media_key(MediaKey.PREVIOUS).ok
+    assert vks2 == [_VK_MEDIA[MediaKey.PREVIOUS]]
+
+    # When VK send also fails, return ActionResult.fail
+    plat_fail, _ = make(media=None, vk_ok=False)
+    assert not plat_fail.media_key(MediaKey.STOP).ok
+
+
+def test_pause_and_resume_media_via_winrt_only_resumes_playing():
+    media = FakeMediaBackend(playing=["Spotify.exe", "Brave.exe"])
+    vks: list[int] = []
+    plat, rec = make(media=media, vk_log=vks)
+
+    handles = plat.pause_media_for_listening()
+    assert handles == ["Spotify.exe", "Brave.exe"]
+    assert vks == []
+    assert rec.calls == []
+
+    plat.resume_media(handles)
+    assert media.resumed == [["Spotify.exe", "Brave.exe"]]
+    assert vks == []
+
+
+def test_pause_and_resume_media_via_powershell_gsmtc():
+    vks: list[int] = []
+    plat, rec = make(
+        responses={("powershell", "-NoProfile"): ("Spotify.exe\n", 0)},
+        media=None,
+        vk_log=vks,
+    )
+    handles = plat.pause_media_for_listening()
+    assert handles == ["Spotify.exe"]
+    assert vks == []
+    assert rec.calls[0][0] == "powershell"
+    assert "-EncodedCommand" in rec.calls[0]
+
+    plat.resume_media(handles)
+    assert len(rec.calls) == 2
+    assert rec.calls[1][0] == "powershell"
+    assert vks == []
+
+
+def test_pause_media_nothing_playing_does_not_send_vk():
+    vks: list[int] = []
+    plat, _ = make(
+        responses={("powershell", "-NoProfile"): ("", 0)},
+        media=None,
+        vk_log=vks,
+    )
+    assert plat.pause_media_for_listening() == []
+    assert vks == []
+
+
+def test_pause_and_resume_media_falls_back_to_vk_play_pause():
+    vks: list[int] = []
+    plat, _ = make(
+        responses={("powershell", "-NoProfile"): ("", 1)},
+        media=None,
+        vk_log=vks,
+    )
+    handles = plat.pause_media_for_listening()
+    assert handles == [_FALLBACK_MEDIA_HANDLE]
+    assert vks == [_VK_MEDIA[MediaKey.PLAY_PAUSE]]
+
+    plat.resume_media(handles)
+    assert vks == [_VK_MEDIA[MediaKey.PLAY_PAUSE], _VK_MEDIA[MediaKey.PLAY_PAUSE]]
+
+
+def test_resume_media_empty_handles_is_noop():
+    media = FakeMediaBackend()
+    vks: list[int] = []
+    plat, rec = make(media=media, vk_log=vks)
+    plat.resume_media([])
+    assert media.resumed == []
+    assert rec.calls == []
+    assert vks == []
+
+
 @pytest.mark.live
 def test_live_default_runner_executes_hidden_python():
     cp = _default_runner([sys.executable, "-c", "print('vela-ok')"], 5.0)
@@ -213,3 +350,11 @@ def test_live_default_runner_executes_hidden_python():
 def test_live_get_volume_reads_master_volume():
     vol = WindowsPlatform().get_volume()
     assert vol is None or (0 <= vol <= 100)
+
+
+@pytest.mark.live
+def test_live_gsmtc_session_manager_reachable():
+    script = _GSMTC_PREAMBLE + "Write-Output $mgr.GetSessions().Count\n"
+    cp = _default_runner(_ps_encoded(script), 5.0)
+    assert _ok(cp)
+    assert cp is not None and cp.stdout.strip().isdigit()
