@@ -10,3 +10,4 @@ One line per merged PR: `date | machine | PR | what changed`.
 - 2026-12-20 | windows | #4 | Windows `media_key`, `pause_media_for_listening`, `resume_media` via WinRT GSMTC with `VK_MEDIA_*` fallback + tests.
 - 2026-12-20 | windows | #5 | Windows `open_app`, `close_app` (`EnumWindows` + `WM_CLOSE`), `list_installed_apps` (Start Menu `.lnk`, App Paths, `shell:AppsFolder`) + tests.
 - 2026-12-20 | windows | #6 | Windows `open_path`, `open_url` (http/https only), `move_to_trash` (`SHFileOperationW` + `FOF_ALLOWUNDO`), `known_folders` (`SHGetKnownFolderPath`) + tests.
+- 2026-12-20 | windows | #7 | Windows `power`, `is_screen_locked` (`OpenInputDesktop`), `set_brightness` (WMI `WmiMonitorBrightnessMethods`) + tests.
