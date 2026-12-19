@@ -6,3 +6,4 @@ One line per merged PR: `date | machine | PR | what changed`.
 - 2026-12-20 | linux | #9 | Phase 1 benchmark tooling: ONNX model registry/downloader, 30-sentence corpus, recorder, benchmark runner, and unit tests.
 - 2026-12-20 | windows | #1 | Windows Python 3.12 dev setup, `vela doctor` cp1252/CRLF device-name fix + test.
 - 2026-12-20 | windows | #2 | `WindowsPlatform` `_run`/`_spawn`/`_which` injection with `CREATE_NO_WINDOW` + `tests/test_windows_platform.py`.
+- 2026-12-20 | windows | #3 | Windows `get_volume`, `set_volume`, `set_mute` via pycaw `IAudioEndpointVolume` + unit/live tests.
