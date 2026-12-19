@@ -38,6 +38,9 @@ EnumWindowsFn = Callable[[], list[WindowInfo]]
 PostCloseFn = Callable[[int], bool]
 TrashFn = Callable[[Path, int], bool]
 KnownFolderFn = Callable[[str], Path | None]
+BoolActionFn = Callable[[], bool]
+DesktopNameFn = Callable[[], str | None]
+BrightnessFn = Callable[[int], bool | None]
 
 NOT_IMPLEMENTED = "NOT_IMPLEMENTED"
 
@@ -46,6 +49,8 @@ _DETACHED_FLAGS: int = _NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROU
 
 _WM_CLOSE = 0x0010
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_DESKTOP_READOBJECTS = 0x0001
+_UOI_NAME = 2
 
 _FO_DELETE = 0x0003
 _FOF_SILENT = 0x0004
@@ -461,6 +466,87 @@ def _default_known_folder(guid_str: str) -> Path | None:
         ole32.CoTaskMemFree(path_ptr)
 
 
+def _default_lock_workstation() -> bool:
+    try:
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        return bool(user32.LockWorkStation())
+    except (AttributeError, OSError):
+        return False
+
+
+def _default_suspend() -> bool:
+    """Put Windows to sleep (hibernate=False, force=False, disableWake=False)."""
+    try:
+        powrprof = ctypes.windll.powrprof  # type: ignore[attr-defined]
+        return bool(powrprof.SetSuspendState(0, 0, 0))
+    except (AttributeError, OSError):
+        return False
+
+
+def _default_input_desktop_name() -> str | None:
+    """Return active input desktop name (e.g. 'Default'), or None if inaccessible/locked."""
+    try:
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+    except AttributeError:
+        return "Default"
+    user32.OpenInputDesktop.argtypes = [ctypes.c_uint32, ctypes.c_bool, ctypes.c_uint32]
+    user32.OpenInputDesktop.restype = ctypes.c_void_p
+    user32.CloseDesktop.argtypes = [ctypes.c_void_p]
+    user32.CloseDesktop.restype = ctypes.c_bool
+    handle = user32.OpenInputDesktop(0, False, _DESKTOP_READOBJECTS)
+    if not handle:
+        return None
+    try:
+        buf = ctypes.create_unicode_buffer(256)
+        needed = ctypes.c_ulong(0)
+        ok = user32.GetUserObjectInformationW(
+            ctypes.c_void_p(handle), _UOI_NAME, buf, ctypes.sizeof(buf), ctypes.byref(needed)
+        )
+        return buf.value if ok else None
+    finally:
+        user32.CloseDesktop(ctypes.c_void_p(handle))
+
+
+def _default_wmi_brightness(percent: int) -> bool | None:
+    """Set built-in display brightness via WMI WmiMonitorBrightnessMethods.
+
+    Returns True on success, False if unsupported (e.g. desktop monitor),
+    or None if win32com isn't installed so the PowerShell WMI fallback can run.
+    """
+    try:
+        import pythoncom
+        import win32com.client
+    except ImportError:
+        return None
+    try:
+        try:
+            pythoncom.CoInitialize()
+        except Exception:
+            pass
+        wmi = win32com.client.GetObject(r"winmgmts:\\.\root\WMI")
+        methods = list(wmi.ExecQuery("SELECT * FROM WmiMonitorBrightnessMethods"))
+        if not methods:
+            return False
+        for monitor in methods:
+            monitor.WmiSetBrightness(1, int(percent))
+        return True
+    except Exception:
+        return False
+
+
+def _wmi_brightness_script(percent: int) -> str:
+    return (
+        "$ms = @(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods "
+        "-ErrorAction Stop)\n"
+        "if ($ms.Count -eq 0) { exit 1 }\n"
+        "foreach ($m in $ms) {\n"
+        f"    $null = Invoke-CimMethod -InputObject $m -MethodName WmiSetBrightness "
+        f"-Arguments @{{ Timeout = 1; Brightness = {int(percent)} }} -ErrorAction Stop\n"
+        "}\n"
+        "Write-Output 'OK'\n"
+    )
+
+
 def _ok(cp: subprocess.CompletedProcess | None) -> bool:
     return cp is not None and cp.returncode == 0
 
@@ -484,6 +570,10 @@ class WindowsPlatform(Platform):
         post_close: PostCloseFn = _default_post_close,
         trash_fn: TrashFn = _default_move_to_trash,
         known_folder_fn: KnownFolderFn = _default_known_folder,
+        lock_fn: BoolActionFn = _default_lock_workstation,
+        sleep_fn: BoolActionFn = _default_suspend,
+        input_desktop_name: DesktopNameFn = _default_input_desktop_name,
+        brightness_fn: BrightnessFn = _default_wmi_brightness,
     ) -> None:
         self._run = runner
         self._spawn = spawner
@@ -499,6 +589,10 @@ class WindowsPlatform(Platform):
         self._post_close = post_close
         self._trash_fn = trash_fn
         self._known_folder_fn = known_folder_fn
+        self._lock_fn = lock_fn
+        self._sleep_fn = sleep_fn
+        self._input_desktop_name = input_desktop_name
+        self._brightness_fn = brightness_fn
 
     # ---- apps -----------------------------------------------------------
     def _candidate_tokens(self, app_id: str) -> tuple[str, ...]:
@@ -690,8 +784,16 @@ class WindowsPlatform(Platform):
         return ActionResult.success("Muted" if muted else "Unmuted")
 
     def set_brightness(self, percent: int) -> ActionResult:
-        """WMI WmiMonitorBrightnessMethods (laptops only)."""
-        return _todo()
+        """Set built-in display brightness (1-100) via WMI WmiMonitorBrightnessMethods."""
+        p = max(1, min(100, int(percent)))
+        res = self._brightness_fn(p)
+        if res is True:
+            return ActionResult.success(f"Brightness {p} percent", brightness=p)
+        if res is None:
+            cp = self._run(_ps_encoded(_wmi_brightness_script(p)), 3)
+            if _ok(cp) and cp is not None and "OK" in cp.stdout:
+                return ActionResult.success(f"Brightness {p} percent", brightness=p)
+        return ActionResult.fail("This screen's brightness can't be controlled")
 
     # ---- media ----------------------------------------------------------
     def media_key(self, key: MediaKey) -> ActionResult:
@@ -786,12 +888,29 @@ class WindowsPlatform(Platform):
 
     # ---- power & session ------------------------------------------------
     def power(self, action: PowerAction) -> ActionResult:
-        """LockWorkStation / SetSuspendState / shutdown /s /t 0 / shutdown /r."""
-        return _todo()
+        """Run a Windows power/session action (Lock, Sleep, Shutdown, Restart, Logout)."""
+        if action is PowerAction.LOCK:
+            if self._lock_fn():
+                return ActionResult.success(action.value)
+            return ActionResult.fail("I couldn't lock")
+        if action is PowerAction.SLEEP:
+            if self._sleep_fn():
+                return ActionResult.success(action.value)
+            return ActionResult.fail("I couldn't sleep")
+        commands: dict[PowerAction, list[str]] = {
+            PowerAction.SHUTDOWN: ["shutdown", "/s", "/t", "0"],
+            PowerAction.RESTART: ["shutdown", "/r", "/t", "0"],
+            PowerAction.LOGOUT: ["shutdown", "/l"],
+        }
+        cmd = commands.get(action)
+        if cmd is not None and _ok(self._run(cmd, 5)):
+            return ActionResult.success(action.value)
+        return ActionResult.fail(f"I couldn't {action.value}")
 
     def is_screen_locked(self) -> bool:
-        """WTS session notifications or OpenInputDesktop check."""
-        return False
+        """True when the Windows secure desktop / lock screen is active."""
+        desktop = self._input_desktop_name()
+        return desktop is None or desktop.lower() != "default"
 
     # ---- process --------------------------------------------------------
     def set_self_priority(self, priority: Priority) -> None:

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from vela.platform import MediaKey
+from vela.platform import MediaKey, PowerAction
 from vela.platform.windows import (
     _FALLBACK_MEDIA_HANDLE,
     _FOF_ALLOWUNDO,
@@ -120,6 +120,13 @@ def make(
     trash_log: list[tuple[Path, int]] | None = None,
     trash_ok: bool = True,
     known_folder_map: dict[str, Path] | None = None,
+    lock_log: list[str] | None = None,
+    lock_ok: bool = True,
+    sleep_log: list[str] | None = None,
+    sleep_ok: bool = True,
+    desktop_name: str | None = "Default",
+    brightness_log: list[int] | None = None,
+    brightness_result: bool | None = True,
 ):
     rec = Recorder(responses)
     ep = audio if audio is not None else FakeAudioEndpoint()
@@ -131,6 +138,9 @@ def make(
     closed = closed_hwnds if closed_hwnds is not None else []
     trashed = trash_log if trash_log is not None else []
     kf_map = known_folder_map or {}
+    locks = lock_log if lock_log is not None else []
+    sleeps = sleep_log if sleep_log is not None else []
+    brights = brightness_log if brightness_log is not None else []
 
     def send_vk(vk: int) -> bool:
         sent_vks.append(vk)
@@ -147,6 +157,18 @@ def make(
         trashed.append((path, flags))
         return trash_ok
 
+    def lock_fn() -> bool:
+        locks.append("lock")
+        return lock_ok
+
+    def sleep_fn() -> bool:
+        sleeps.append("sleep")
+        return sleep_ok
+
+    def brightness_fn(percent: int) -> bool | None:
+        brights.append(percent)
+        return brightness_result
+
     plat = WindowsPlatform(
         runner=rec.run,
         spawner=rec.spawn,
@@ -162,6 +184,10 @@ def make(
         post_close=post_close,
         trash_fn=trash_fn,
         known_folder_fn=lambda guid: kf_map.get(guid),
+        lock_fn=lock_fn,
+        sleep_fn=sleep_fn,
+        input_desktop_name=lambda: desktop_name,
+        brightness_fn=brightness_fn,
     )
     return plat, rec
 
@@ -559,6 +585,77 @@ def test_known_folders_respects_onedrive_redirection_and_fallbacks():
     }
 
 
+def test_power_actions_all_faked():
+    locks: list[str] = []
+    sleeps: list[str] = []
+    plat, rec = make(lock_log=locks, sleep_log=sleeps)
+
+    assert plat.power(PowerAction.LOCK).ok
+    assert locks == ["lock"]
+
+    assert plat.power(PowerAction.SLEEP).ok
+    assert sleeps == ["sleep"]
+
+    assert plat.power(PowerAction.SHUTDOWN).ok
+    assert rec.calls[-1] == ["shutdown", "/s", "/t", "0"]
+
+    assert plat.power(PowerAction.RESTART).ok
+    assert rec.calls[-1] == ["shutdown", "/r", "/t", "0"]
+
+    assert plat.power(PowerAction.LOGOUT).ok
+    assert rec.calls[-1] == ["shutdown", "/l"]
+
+
+def test_power_actions_report_failures():
+    plat_fail, _ = make(
+        responses={("shutdown", "/s"): ("", 1)},
+        lock_ok=False,
+        sleep_ok=False,
+    )
+    assert not plat_fail.power(PowerAction.LOCK).ok
+    assert not plat_fail.power(PowerAction.SLEEP).ok
+    assert not plat_fail.power(PowerAction.SHUTDOWN).ok
+
+
+def test_is_screen_locked_detects_default_winlogon_and_denied():
+    plat_unlocked, _ = make(desktop_name="Default")
+    assert plat_unlocked.is_screen_locked() is False
+
+    plat_winlogon, _ = make(desktop_name="Winlogon")
+    assert plat_winlogon.is_screen_locked() is True
+
+    plat_denied, _ = make(desktop_name=None)
+    assert plat_denied.is_screen_locked() is True
+
+
+def test_set_brightness_clamps_and_fails_gracefully_on_desktop():
+    levels: list[int] = []
+    plat, _ = make(brightness_log=levels, brightness_result=True)
+    r_hi = plat.set_brightness(150)
+    r_lo = plat.set_brightness(0)
+    assert r_hi.ok and r_hi.data == {"brightness": 100}
+    assert r_lo.ok and r_lo.data == {"brightness": 1}
+    assert levels == [100, 1]
+
+    # Desktop monitor without WMI brightness support fails gracefully
+    plat_desktop, _ = make(brightness_result=False)
+    assert not plat_desktop.set_brightness(50).ok
+
+    # When COM helper returns None, falls back to PowerShell WMI via runner
+    plat_ps, rec = make(
+        responses={("powershell", "-NoProfile"): ("OK\n", 0)},
+        brightness_result=None,
+    )
+    assert plat_ps.set_brightness(70).ok
+    assert rec.calls[0][0] == "powershell"
+
+    plat_ps_fail, _ = make(
+        responses={("powershell", "-NoProfile"): ("", 1)},
+        brightness_result=None,
+    )
+    assert not plat_ps_fail.set_brightness(70).ok
+
+
 @pytest.mark.live
 def test_live_default_runner_executes_hidden_python():
     cp = _default_runner([sys.executable, "-c", "print('vela-ok')"], 5.0)
@@ -595,3 +692,10 @@ def test_live_known_folders_resolves_real_windows_paths():
     assert expected.issubset(folders.keys())
     assert folders["home"].is_dir()
     assert folders["documents"].is_dir()
+
+
+@pytest.mark.live
+def test_live_is_screen_locked_reads_active_desktop():
+    locked = WindowsPlatform().is_screen_locked()
+    assert isinstance(locked, bool)
+    assert locked is False
