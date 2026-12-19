@@ -10,7 +10,10 @@ Rules: no admin rights, no console windows flashing on screen
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import ctypes
+import json
 import shutil
 import subprocess
 from collections.abc import Callable, Sequence
@@ -22,11 +25,158 @@ from .base import ActionResult, MediaKey, Platform, PowerAction, Priority
 Runner = Callable[[Sequence[str], float], subprocess.CompletedProcess | None]
 Spawner = Callable[[Sequence[str]], bool]
 AudioEndpointFactory = Callable[[], Any | None]
+MediaBackendFactory = Callable[[], Any | None]
+VkSender = Callable[[int], bool]
 
 NOT_IMPLEMENTED = "NOT_IMPLEMENTED"
 
 _NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _DETACHED_FLAGS: int = _NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
+_VK_MEDIA: dict[MediaKey, int] = {
+    MediaKey.PLAY_PAUSE: 0xB3,
+    MediaKey.NEXT: 0xB0,
+    MediaKey.PREVIOUS: 0xB1,
+    MediaKey.STOP: 0xB2,
+}
+_KEYEVENTF_EXTENDEDKEY = 0x0001
+_KEYEVENTF_KEYUP = 0x0002
+_FALLBACK_MEDIA_HANDLE = "__vk_media_play_pause__"
+
+_GSMTC_TYPE = "Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager"
+_GSMTC_PREAMBLE = (
+    "Add-Type -AssemblyName System.Runtime.WindowsRuntime\n"
+    "$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {\n"
+    "    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and\n"
+    "    $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'\n"
+    "})[0]\n"
+    "function Await-WinRt($op, $resultType) {\n"
+    "    $asTaskGeneric.MakeGenericMethod($resultType).Invoke($null, @($op))"
+    ".GetAwaiter().GetResult()\n"
+    "}\n"
+    f"$t = [{_GSMTC_TYPE}, Windows.Media.Control, ContentType=WindowsRuntime]\n"
+    f"$mgr = Await-WinRt ([{_GSMTC_TYPE}]::RequestAsync()) $t\n"
+)
+
+_GSMTC_PAUSE_SCRIPT = (
+    _GSMTC_PREAMBLE
+    + """\
+foreach ($s in $mgr.GetSessions()) {
+    if ($s.GetPlaybackInfo().PlaybackStatus.ToString() -eq 'Playing') {
+        $paused = Await-WinRt ($s.TryPauseAsync()) ([bool])
+        if ($paused) {
+            Write-Output $s.SourceAppUserModelId
+        }
+    }
+}
+"""
+)
+
+
+def _ps_encoded(script: str) -> list[str]:
+    full = "$ProgressPreference = 'SilentlyContinue'\n" + script
+    encoded = base64.b64encode(full.encode("utf-16-le")).decode("ascii")
+    return ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
+
+
+def _gsmtc_resume_script(handles: Sequence[str]) -> str:
+    payload = base64.b64encode(json.dumps(list(handles)).encode("utf-8")).decode("ascii")
+    return (
+        _GSMTC_PREAMBLE
+        + f"$raw = [Convert]::FromBase64String('{payload}')\n"
+        + "$targets = [System.Text.Encoding]::UTF8.GetString($raw) | ConvertFrom-Json\n"
+        + "foreach ($s in $mgr.GetSessions()) {\n"
+        + "    if ($targets -contains $s.SourceAppUserModelId) {\n"
+        + "        $null = Await-WinRt ($s.TryPlayAsync()) ([bool])\n"
+        + "    }\n"
+        + "}\n"
+    )
+
+
+def _default_send_vk(vk: int) -> bool:
+    try:
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        user32.keybd_event(vk, 0, _KEYEVENTF_EXTENDEDKEY, 0)
+        user32.keybd_event(vk, 0, _KEYEVENTF_EXTENDEDKEY | _KEYEVENTF_KEYUP, 0)
+        return True
+    except (AttributeError, OSError):
+        return False
+
+
+class _WinRtMediaBackend:
+    """In-process WinRT GSMTC adapter used when `winrt-Windows.Media.Control` is installed."""
+
+    def __init__(self, control_mod: Any) -> None:
+        self._mod = control_mod
+
+    def _run_coro(self, coro: Any) -> Any:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(coro)
+        loop = asyncio.new_event_loop()
+        try:
+            return loop.run_until_complete(coro)
+        finally:
+            loop.close()
+
+    def media_key(self, key: MediaKey) -> bool:
+        async def _send() -> bool:
+            mgr = await self._mod.GlobalSystemMediaTransportControlsSessionManager.request_async()
+            session = mgr.get_current_session()
+            if session is None:
+                return False
+            methods = {
+                MediaKey.PLAY_PAUSE: session.try_toggle_play_pause_async,
+                MediaKey.NEXT: session.try_skip_next_async,
+                MediaKey.PREVIOUS: session.try_skip_previous_async,
+                MediaKey.STOP: session.try_stop_async,
+            }
+            return bool(await methods[key]())
+
+        try:
+            return bool(self._run_coro(_send()))
+        except Exception:
+            return False
+
+    def pause_playing(self) -> list[str]:
+        async def _pause() -> list[str]:
+            mgr = await self._mod.GlobalSystemMediaTransportControlsSessionManager.request_async()
+            playing_status = (
+                self._mod.GlobalSystemMediaTransportControlsSessionPlaybackStatus.PLAYING
+            )
+            paused: list[str] = []
+            for session in mgr.get_sessions():
+                info = session.get_playback_info()
+                if info and info.playback_status == playing_status:
+                    if await session.try_pause_async():
+                        paused.append(str(session.source_app_user_model_id))
+            return paused
+
+        return list(self._run_coro(_pause()))
+
+    def resume(self, handles: Sequence[str]) -> None:
+        targets = set(handles)
+
+        async def _resume() -> None:
+            mgr = await self._mod.GlobalSystemMediaTransportControlsSessionManager.request_async()
+            for session in mgr.get_sessions():
+                if str(session.source_app_user_model_id) in targets:
+                    await session.try_play_async()
+
+        self._run_coro(_resume())
+
+
+def _default_media_backend() -> Any | None:
+    for mod_name in ("winrt.windows.media.control", "winsdk.windows.media.control"):
+        try:
+            mod = __import__(
+                mod_name, fromlist=["GlobalSystemMediaTransportControlsSessionManager"]
+            )
+            return _WinRtMediaBackend(mod)
+        except ImportError:
+            continue
+    return None
 
 
 def _todo() -> ActionResult:
@@ -102,11 +252,15 @@ class WindowsPlatform(Platform):
         spawner: Spawner = _default_spawner,
         which: Callable[[str], str | None] = shutil.which,
         audio_endpoint: AudioEndpointFactory = _default_audio_endpoint,
+        media_backend: MediaBackendFactory = _default_media_backend,
+        send_vk: VkSender = _default_send_vk,
     ) -> None:
         self._run = runner
         self._spawn = spawner
         self._which = which
         self._audio_endpoint = audio_endpoint
+        self._media_backend = media_backend
+        self._send_vk = send_vk
 
     # ---- apps -----------------------------------------------------------
     def open_app(self, app_id: str) -> ActionResult:
@@ -162,15 +316,50 @@ class WindowsPlatform(Platform):
 
     # ---- media ----------------------------------------------------------
     def media_key(self, key: MediaKey) -> ActionResult:
-        """keybd_event VK_MEDIA_* or GlobalSystemMediaTransportControls (winrt)."""
-        return _todo()
+        """Send media key via WinRT GSMTC when available, falling back to VK_MEDIA_*."""
+        backend = self._media_backend()
+        if backend is not None:
+            try:
+                if backend.media_key(key):
+                    return ActionResult.success("")
+            except Exception:
+                pass
+        if self._send_vk(_VK_MEDIA[key]):
+            return ActionResult.success("")
+        return ActionResult.fail("I couldn't send the media key")
 
     def pause_media_for_listening(self) -> list[str]:
-        """GlobalSystemMediaTransportControlsSessionManager: pause Playing sessions."""
+        """Pause Playing GSMTC sessions and return handles; fall back to VK_MEDIA_PLAY_PAUSE."""
+        backend = self._media_backend()
+        if backend is not None:
+            try:
+                return list(backend.pause_playing())
+            except Exception:
+                pass
+        cp = self._run(_ps_encoded(_GSMTC_PAUSE_SCRIPT), 3)
+        if _ok(cp) and cp is not None:
+            return [line.strip() for line in cp.stdout.splitlines() if line.strip()]
+        if self._send_vk(_VK_MEDIA[MediaKey.PLAY_PAUSE]):
+            return [_FALLBACK_MEDIA_HANDLE]
         return []
 
     def resume_media(self, handles: list[str]) -> None:
-        return None
+        """Resume only the media sessions previously paused by pause_media_for_listening."""
+        if not handles:
+            return
+        real_handles = [h for h in handles if h != _FALLBACK_MEDIA_HANDLE]
+        if _FALLBACK_MEDIA_HANDLE in handles:
+            self._send_vk(_VK_MEDIA[MediaKey.PLAY_PAUSE])
+        if not real_handles:
+            return
+        backend = self._media_backend()
+        if backend is not None:
+            try:
+                backend.resume(real_handles)
+                return
+            except Exception:
+                pass
+        self._run(_ps_encoded(_gsmtc_resume_script(real_handles)), 3)
 
     # ---- files & web ----------------------------------------------------
     def open_path(self, path: Path) -> ActionResult:
