@@ -9,10 +9,22 @@ import sys
 from . import __version__
 
 
+def _configure_stdio() -> None:
+    """Avoid UnicodeEncodeError on Windows consoles with cp1252/legacy codepages."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def doctor() -> int:
     from .config import load_config, user_config_dir
     from .platform import get_platform
 
+    _configure_stdio()
     print(f"Vela {__version__}  |  Python {sys.version.split()[0]}  |  {_py_platform.platform()}")
     plat = get_platform()
     print(f"Platform backend: {plat.name}")
@@ -28,7 +40,8 @@ def doctor() -> int:
         print("Input devices:")
         for i, dev in enumerate(sd.query_devices()):
             if dev["max_input_channels"] > 0:
-                print(f"  [{i}] {dev['name']}  ({int(dev['default_samplerate'])} Hz)")
+                name = " ".join(str(dev["name"]).split())
+                print(f"  [{i}] {name}  ({int(dev['default_samplerate'])} Hz)")
     except ImportError:
         print("Input devices: install extras with  pip install -e .[audio]")
     return 0
