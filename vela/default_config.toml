@@ -1,0 +1,47 @@
+# Vela default configuration. Copy to ~/.config/vela/config.toml (Linux) or
+# %APPDATA%\vela\config.toml (Windows) and change only what you need.
+# API keys NEVER go here; they live in the OS keyring.
+
+[audio]
+input_device = ""          # "" = system default; set by the first-run wizard
+sample_rate = 16000
+pause_media_while_listening = true
+
+[wake]
+model = "hey_jarvis"       # temporary; replaced by our own "hey_vela" in v1.1
+threshold = 0.5            # raise if it wakes up by itself
+whistle_enabled = false    # v1.1
+
+[vad]
+end_of_speech_ms = 700     # silence that ends a command
+max_command_s = 15
+
+[speech]
+languages = ["ta", "en"]   # language packs in vela/lang/<code>/
+reply_language = "en"      # decision Q3: always reply in English
+tts_voice = "en_US-lessac-medium"
+unload_after_idle_s = 180  # budget: free speech models after 3 idle minutes
+
+[owner]
+voiceprint_required_for_risky = true   # decision Q11: mismatch => reject
+
+[llm]
+backend = "auto"           # auto | ollama | llama-server | cloud | off
+local_model = "llama3.2:3b"
+unload_after_idle_s = 300
+min_free_ram_mb = 2500     # refuse to load below this (budget Q24)
+cloud_base_url = ""        # any OpenAI-compatible endpoint; key is in the keyring
+shell_commands = false     # decision Q9: off by default, owner-only when on
+
+[budget]                   # checked by scripts/benchmark and CI
+idle_ram_mb = 150
+idle_cpu_percent = 3
+active_extra_ram_mb = 800
+simple_command_latency_s = 2.0
+
+[online]
+weather_provider = "open-meteo"
+
+[aliases]                  # spoken name -> app id; language packs add more
+"குரோம்" = "chrome"
+"ஃபயர்பாக்ஸ்" = "firefox"

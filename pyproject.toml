@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vela"
+version = "0.0.1"
+description = "Offline-first Tamil + English voice assistant for Windows and Linux"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12,<3.13"
+dependencies = []
+
+[project.optional-dependencies]
+# Runtime extras are added phase by phase (see AGENTS.md).
+audio = ["sounddevice>=0.4.6", "numpy>=1.26"]
+windows = ["pywin32>=306; sys_platform == 'win32'", "pycaw>=20240316; sys_platform == 'win32'"]
+dev = ["pytest>=8", "ruff>=0.5"]
+
+[project.scripts]
+vela = "vela.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["vela*"]
+
+[tool.setuptools.package-data]
+vela = ["default_config.toml", "lang/*/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+  "linux_only: runs only on Linux",
+  "windows_only: runs only on Windows",
+  "live: touches real hardware/OS state; never run in CI",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
