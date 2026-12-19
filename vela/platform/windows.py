@@ -10,15 +10,18 @@ Rules: no admin rights, no console windows flashing on screen
 
 from __future__ import annotations
 
+import ctypes
 import shutil
 import subprocess
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 from .base import ActionResult, MediaKey, Platform, PowerAction, Priority
 
 Runner = Callable[[Sequence[str], float], subprocess.CompletedProcess | None]
 Spawner = Callable[[Sequence[str]], bool]
+AudioEndpointFactory = Callable[[], Any | None]
 
 NOT_IMPLEMENTED = "NOT_IMPLEMENTED"
 
@@ -28,6 +31,31 @@ _DETACHED_FLAGS: int = _NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROU
 
 def _todo() -> ActionResult:
     return ActionResult.fail(NOT_IMPLEMENTED)
+
+
+def _default_audio_endpoint() -> Any | None:
+    """Return pycaw's master IAudioEndpointVolume interface, or None if unavailable."""
+    try:
+        import comtypes
+        from comtypes import CLSCTX_ALL
+        from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
+    except ImportError:
+        return None
+    try:
+        try:
+            comtypes.CoInitialize()
+        except OSError:
+            pass
+        speakers = AudioUtilities.GetSpeakers()
+        if speakers is None:
+            return None
+        endpoint = getattr(speakers, "EndpointVolume", None)
+        if endpoint is not None:
+            return endpoint
+        interface = speakers.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+        return ctypes.cast(interface, ctypes.POINTER(IAudioEndpointVolume))
+    except Exception:
+        return None
 
 
 def _default_runner(args: Sequence[str], timeout: float) -> subprocess.CompletedProcess | None:
@@ -73,10 +101,12 @@ class WindowsPlatform(Platform):
         runner: Runner = _default_runner,
         spawner: Spawner = _default_spawner,
         which: Callable[[str], str | None] = shutil.which,
+        audio_endpoint: AudioEndpointFactory = _default_audio_endpoint,
     ) -> None:
         self._run = runner
         self._spawn = spawner
         self._which = which
+        self._audio_endpoint = audio_endpoint
 
     # ---- apps -----------------------------------------------------------
     def open_app(self, app_id: str) -> ActionResult:
@@ -93,14 +123,38 @@ class WindowsPlatform(Platform):
 
     # ---- sound & screen -------------------------------------------------
     def get_volume(self) -> int | None:
-        """pycaw IAudioEndpointVolume."""
-        return None
+        """Read master output volume (0-100) via pycaw IAudioEndpointVolume."""
+        ep = self._audio_endpoint()
+        if ep is None:
+            return None
+        try:
+            scalar = float(ep.GetMasterVolumeLevelScalar())
+        except Exception:
+            return None
+        return max(0, min(100, round(scalar * 100)))
 
     def set_volume(self, percent: int) -> ActionResult:
-        return _todo()
+        """Set master output volume (clamped 0-100) via pycaw IAudioEndpointVolume."""
+        p = max(0, min(100, int(percent)))
+        ep = self._audio_endpoint()
+        if ep is None:
+            return ActionResult.fail("I couldn't change the volume")
+        try:
+            ep.SetMasterVolumeLevelScalar(p / 100.0, None)
+        except Exception:
+            return ActionResult.fail("I couldn't change the volume")
+        return ActionResult.success(f"Volume {p} percent", volume=p)
 
     def set_mute(self, muted: bool) -> ActionResult:
-        return _todo()
+        """Mute or unmute master output via pycaw IAudioEndpointVolume."""
+        ep = self._audio_endpoint()
+        if ep is None:
+            return ActionResult.fail("I couldn't change mute")
+        try:
+            ep.SetMute(1 if muted else 0, None)
+        except Exception:
+            return ActionResult.fail("I couldn't change mute")
+        return ActionResult.success("Muted" if muted else "Unmuted")
 
     def set_brightness(self, percent: int) -> ActionResult:
         """WMI WmiMonitorBrightnessMethods (laptops only)."""
