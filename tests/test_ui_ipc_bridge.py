@@ -25,7 +25,12 @@ from vela.service.loop import VoiceService
 from vela.service.state import AssistantState, ServiceEvent
 from vela.speech.stt import TranscriptPair
 from vela.ui.app import PYSIDE6_INSTALL_HINT, run_ui
-from vela.ui.ipc_bridge import ServiceConnectionWorker, UiUpdate, parse_ipc_message
+from vela.ui.ipc_bridge import (
+    ServiceConnectionWorker,
+    UiUpdate,
+    parse_ipc_message,
+    ui_signal_actions,
+)
 from vela.ui.settings import is_forbidden_config_key, save_user_config_overrides
 
 
@@ -231,6 +236,58 @@ def test_parse_ipc_message_all_event_types():
     unk = parse_ipc_message({"type": "mystery", "state": "bogus"})
     assert unk.kind == "unknown"
     assert unk.state is None
+
+
+def test_confirming_reply_routes_to_confirmation_requested_not_reply_received():
+    # Speaking reply routes normally to reply_received.
+    speaking_reply = parse_ipc_message(
+        {"type": "reply", "state": "speaking", "payload": {"text": "Opening Firefox."}}
+    )
+    assert ui_signal_actions(speaking_reply) == [("reply_received", ("Opening Firefox.",))]
+
+    # Confirming reply (emitted by _speak(..., set_speaking_state=False) right after
+    # entering CONFIRMING) must route to confirmation_requested so it never clobbers
+    # overlay.set_confirmation().
+    confirming_reply = parse_ipc_message(
+        {
+            "type": "reply",
+            "state": "confirming",
+            "payload": {"text": "Say yes to restart the computer."},
+        }
+    )
+    actions = ui_signal_actions(confirming_reply)
+    assert actions == [("confirmation_requested", ("Say yes to restart the computer.",))]
+    assert all(sig != "reply_received" for sig, _ in actions)
+
+    # End-to-end check on real VoiceService events entering CONFIRMING:
+    plat = FakePlatform()
+    events: list[ServiceEvent] = []
+    svc = VoiceService(
+        platform=plat,
+        wake=FakeWake([]),
+        vad=FakeVad([]),
+        stt=FakeStt(TranscriptPair(ta="", en="restart the computer")),
+        tts=FakeTts(),
+        play_audio=lambda w, s: None,
+        router=CommandRouter(plat, languages=("ta", "en")),
+        safety=SafetyGate(plat, languages=("ta", "en")),
+        speaker=FakeSpeaker(),
+        owner_voiceprint=np.ones(8, dtype=np.float32),
+        on_event=events.append,
+    )
+    assert svc.trigger_wake()
+    svc.process_audio(_frame(0.1))
+    assert svc.state == AssistantState.CONFIRMING
+
+    emitted_signals = [
+        sig
+        for ev in events
+        for sig, _ in ui_signal_actions(
+            parse_ipc_message({"type": ev.type, "state": ev.state.value, "payload": ev.payload})
+        )
+    ]
+    assert "confirmation_requested" in emitted_signals
+    assert "reply_received" not in emitted_signals
 
 
 # ---------------------------------------------------------------------------

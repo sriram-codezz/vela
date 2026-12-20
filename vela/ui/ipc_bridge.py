@@ -269,6 +269,36 @@ class ServiceConnectionWorker:
                 self._stop.wait(self._reconnect_interval_s)
 
 
+def ui_signal_actions(update: UiUpdate) -> list[tuple[str, tuple[Any, ...]]]:
+    """Map a parsed `UiUpdate` to `(signal_name, args)` pairs for `IpcBridge`.
+
+    When `VoiceService` enters `CONFIRMING`, `_speak(..., set_speaking_state=False)`
+    immediately emits a `reply` event with `state="confirming"`. Routing that event
+    to `confirmation_requested` (instead of `reply_received`) keeps confirmation
+    styling and the owner-voiceprint subtitle intact on `OrbOverlay`.
+    """
+    actions: list[tuple[str, tuple[Any, ...]]] = []
+    if update.kind == "state" and update.state is not None:
+        actions.append(("state_changed", (update.state, update.follow_up)))
+        if update.state == AssistantState.CONFIRMING and update.confirmation_prompt:
+            actions.append(("confirmation_requested", (update.confirmation_prompt,)))
+    elif update.kind == "audio_level":
+        actions.append(("audio_level_changed", (update.audio_level,)))
+    elif update.kind == "transcript":
+        if not update.transcript_empty:
+            actions.append(("transcript_received", (update.transcript_en, update.transcript_ta)))
+    elif update.kind == "reply":
+        if update.reply_text:
+            if update.state == AssistantState.CONFIRMING:
+                actions.append(("confirmation_requested", (update.reply_text,)))
+            else:
+                actions.append(("reply_received", (update.reply_text,)))
+    elif update.kind == "error":
+        if update.error_message:
+            actions.append(("error_received", (update.error_message,)))
+    return actions
+
+
 if HAS_PYSIDE6:
 
     class IpcBridge(QObject):
@@ -317,21 +347,8 @@ if HAS_PYSIDE6:
             self.connected_changed.emit(connected)
 
         def _handle_update(self, update: UiUpdate) -> None:
-            if update.kind == "state" and update.state is not None:
-                self.state_changed.emit(update.state, update.follow_up)
-                if update.state == AssistantState.CONFIRMING and update.confirmation_prompt:
-                    self.confirmation_requested.emit(update.confirmation_prompt)
-            elif update.kind == "audio_level":
-                self.audio_level_changed.emit(update.audio_level)
-            elif update.kind == "transcript":
-                if not update.transcript_empty:
-                    self.transcript_received.emit(update.transcript_en, update.transcript_ta)
-            elif update.kind == "reply":
-                if update.reply_text:
-                    self.reply_received.emit(update.reply_text)
-            elif update.kind == "error":
-                if update.error_message:
-                    self.error_received.emit(update.error_message)
+            for signal_name, args in ui_signal_actions(update):
+                getattr(self, signal_name).emit(*args)
 
 else:
 
