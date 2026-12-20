@@ -6,8 +6,11 @@ Must pass completely offline and WITHOUT PySide6 installed in CI.
 from __future__ import annotations
 
 import builtins
+import ctypes
+import sys
 import threading
 import time
+import types
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +27,14 @@ from vela.service.ipc import IpcServer
 from vela.service.loop import VoiceService
 from vela.service.state import AssistantState, ServiceEvent
 from vela.speech.stt import TranscriptPair
-from vela.ui.app import PYSIDE6_INSTALL_HINT, run_ui
+from vela.ui import app as ui_app
+from vela.ui.app import (
+    PYSIDE6_INSTALL_HINT,
+    XCB_CURSOR_INSTALL_HINT,
+    _needs_linux_xcb_cursor_check,
+    is_xcb_cursor_available,
+    run_ui,
+)
 from vela.ui.ipc_bridge import (
     ServiceConnectionWorker,
     UiUpdate,
@@ -639,3 +649,73 @@ def test_vela_ui_prints_install_hint_when_pyside6_missing(monkeypatch, capsys):
     # Also verify CLI subcommand parsing routes `vela ui --demo` cleanly.
     rc_cli = cli_mod.main(["ui", "--demo"])
     assert rc_cli == 1
+
+
+def test_linux_xcb_cursor_preflight_check_and_friendly_error(monkeypatch, capsys, tmp_path: Path):
+    # Platform / QT_QPA_PLATFORM matrix
+    assert _needs_linux_xcb_cursor_check(platform="linux", env={}) is True
+    assert _needs_linux_xcb_cursor_check(platform="linux", env={"QT_QPA_PLATFORM": ""}) is True
+    assert _needs_linux_xcb_cursor_check(platform="linux", env={"QT_QPA_PLATFORM": "xcb"}) is True
+    assert _needs_linux_xcb_cursor_check(platform="linux", env={"QT_QPA_PLATFORM": "XCB"}) is True
+    assert (
+        _needs_linux_xcb_cursor_check(platform="linux", env={"QT_QPA_PLATFORM": "offscreen"})
+        is False
+    )
+    assert (
+        _needs_linux_xcb_cursor_check(platform="linux", env={"QT_QPA_PLATFORM": "wayland"}) is False
+    )
+    assert _needs_linux_xcb_cursor_check(platform="win32", env={}) is False
+    assert _needs_linux_xcb_cursor_check(platform="darwin", env={}) is False
+
+    # Case 1: system libxcb-cursor.so.0 loads directly
+    loaded_names: list[str] = []
+
+    def cdll_system_ok(name: str):
+        loaded_names.append(name)
+        return object()
+
+    monkeypatch.setattr(ctypes, "CDLL", cdll_system_ok)
+    assert is_xcb_cursor_available() is True
+    assert loaded_names == ["libxcb-cursor.so.0"]
+
+    # Case 2: system load fails, bundled PySide6/Qt/lib/libxcb-cursor.so.0 succeeds
+    fake_pyside_dir = tmp_path / "PySide6"
+    bundled = fake_pyside_dir / "Qt" / "lib" / "libxcb-cursor.so.0"
+    bundled.parent.mkdir(parents=True)
+    bundled.write_bytes(b"")
+    fake_pyside = types.ModuleType("PySide6")
+    fake_pyside.__file__ = str(fake_pyside_dir / "__init__.py")
+    monkeypatch.setitem(sys.modules, "PySide6", fake_pyside)
+
+    def cdll_bundled_ok(name: str):
+        if name == str(bundled):
+            return object()
+        raise OSError(f"cannot open {name}")
+
+    monkeypatch.setattr(ctypes, "CDLL", cdll_bundled_ok)
+    assert is_xcb_cursor_available() is True
+
+    # Case 3: both system and bundled missing -> run_ui exits cleanly with code 1 & hint
+    bundled.unlink()
+
+    def cdll_always_fail(name: str):
+        raise OSError(f"cannot open {name}")
+
+    monkeypatch.setattr(ctypes, "CDLL", cdll_always_fail)
+    assert is_xcb_cursor_available() is False
+
+    monkeypatch.setattr(ui_app, "is_pyside6_available", lambda: True)
+    monkeypatch.setattr(ui_app.sys, "platform", "linux")
+    monkeypatch.delenv("QT_QPA_PLATFORM", raising=False)
+
+    rc = run_ui(demo=True)
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert XCB_CURSOR_INSTALL_HINT in err
+    assert "sudo apt install libxcb-cursor0" in err
+
+    # Also triggers when QT_QPA_PLATFORM=xcb explicitly
+    monkeypatch.setenv("QT_QPA_PLATFORM", "xcb")
+    rc_xcb = run_ui(demo=True)
+    assert rc_xcb == 1
+    assert XCB_CURSOR_INSTALL_HINT in capsys.readouterr().err

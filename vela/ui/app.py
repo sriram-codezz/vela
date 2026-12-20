@@ -7,15 +7,22 @@ orb immediately without starting the voice service.
 
 from __future__ import annotations
 
+import ctypes
 import math
+import os
 import signal
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 from vela.service.state import AssistantState
 
 PYSIDE6_INSTALL_HINT = 'PySide6 is not installed. Install UI extras with:\n  pip install -e ".[ui]"'
+XCB_CURSOR_INSTALL_HINT = (
+    "Missing system library libxcb-cursor0 required by Qt on X11. "
+    "Install with: sudo apt install libxcb-cursor0"
+)
 
 
 def is_pyside6_available() -> bool:
@@ -25,6 +32,42 @@ def is_pyside6_available() -> bool:
         return True
     except ImportError:
         return False
+
+
+def _needs_linux_xcb_cursor_check(
+    platform: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True when Qt on Linux will load the X11 `xcb` platform plugin."""
+    plat = sys.platform if platform is None else platform
+    if not plat.startswith("linux"):
+        return False
+    environ = os.environ if env is None else env
+    qpa = environ.get("QT_QPA_PLATFORM", "").strip().lower()
+    return qpa in ("", "xcb")
+
+
+def is_xcb_cursor_available() -> bool:
+    """Return True if `libxcb-cursor.so.0` is loadable via system linker or PySide6 Qt/lib."""
+    try:
+        ctypes.CDLL("libxcb-cursor.so.0")
+        return True
+    except OSError:
+        pass
+
+    try:
+        import PySide6
+
+        pyside_file = getattr(PySide6, "__file__", None)
+        if pyside_file:
+            bundled = Path(pyside_file).parent / "Qt" / "lib" / "libxcb-cursor.so.0"
+            if bundled.exists():
+                ctypes.CDLL(str(bundled))
+                return True
+    except (ImportError, OSError):
+        pass
+
+    return False
 
 
 def _demo_phase_level(state: AssistantState, elapsed_s: float) -> float:
@@ -51,6 +94,10 @@ def run_ui(
     """Launch the separate-process PySide6 tray + monochrome orb overlay app."""
     if not is_pyside6_available():
         print(PYSIDE6_INSTALL_HINT, file=sys.stderr)
+        return 1
+
+    if _needs_linux_xcb_cursor_check() and not is_xcb_cursor_available():
+        print(XCB_CURSOR_INSTALL_HINT, file=sys.stderr)
         return 1
 
     from PySide6.QtCore import QTimer
