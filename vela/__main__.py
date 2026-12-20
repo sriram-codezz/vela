@@ -1,4 +1,4 @@
-"""`python -m vela` entry point (`doctor`, `speak`, `enroll`, `run`)."""
+"""`python -m vela` entry point (`doctor`, `speak`, `enroll`, `run`, `ui`)."""
 
 from __future__ import annotations
 
@@ -288,8 +288,17 @@ def cmd_run(
                 flush=True,
             )
 
-    ipc = IpcServer(user_config_dir() / "service.json")
-    port = ipc.start()
+    service_ref: list[VoiceService] = []
+
+    def _on_ipc_command(cmd: dict[str, object]) -> dict[str, object]:
+        if not service_ref:
+            return {"type": "error", "ok": False, "error": "service_starting"}
+        return service_ref[0].handle_ipc_command(cmd)
+
+    try:
+        ipc = IpcServer(user_config_dir() / "service.json", on_command=_on_ipc_command)
+    except TypeError:
+        ipc = IpcServer(user_config_dir() / "service.json")
 
     out_dev = cfg["audio"].get("output_device", "")
 
@@ -311,6 +320,8 @@ def cmd_run(
         config=cfg,
         on_event=on_event,
     )
+    service_ref.append(service)
+    port = ipc.start()
 
     dev_arg = device if device is not None else cfg["audio"].get("input_device", "")
     mode_label = "echo" if echo else "commands"
@@ -348,6 +359,9 @@ def cmd_run(
         peak_wake = 0.0
         with MicStream(device=dev_arg) as mic:
             while True:
+                if service.consume_pending_wake():
+                    mic.drain()
+                    last_meter = 0.0
                 if no_wake and service.state == AssistantState.IDLE:
                     input("\nPress Enter to speak (Ctrl+C to quit)...")
                     mic.drain()
@@ -356,6 +370,9 @@ def cmd_run(
                         last_meter = 0.0
                 frame = mic.read_frame(timeout=0.25)
                 if frame is None:
+                    if service.consume_pending_wake():
+                        mic.drain()
+                        last_meter = 0.0
                     service.maybe_unload_idle()
                     continue
                 prev_state = service.state
@@ -431,6 +448,17 @@ def cmd_run(
     return 0
 
 
+def cmd_ui(
+    *,
+    demo: bool = False,
+    wizard: bool = False,
+    settings: bool = False,
+) -> int:
+    from .ui.app import run_ui
+
+    return run_ui(demo=demo, open_wizard=wizard, open_settings=settings)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="vela")
     parser.add_argument("--version", action="version", version=f"vela {__version__}")
@@ -473,6 +501,23 @@ def main(argv: list[str] | None = None) -> int:
         help="run in Phase 2 echo mode instead of executing Phase 3 commands",
     )
 
+    p_ui = sub.add_parser("ui", help="launch the separate-process monochrome orb & tray UI")
+    p_ui.add_argument(
+        "--demo",
+        action="store_true",
+        help="preview all orb states with synthetic voice levels (no voice service required)",
+    )
+    p_ui.add_argument(
+        "--wizard",
+        action="store_true",
+        help="open the First-Run Setup Wizard on launch",
+    )
+    p_ui.add_argument(
+        "--settings",
+        action="store_true",
+        help="open the Settings dialog on launch",
+    )
+
     args = parser.parse_args(argv)
     if args.cmd == "doctor":
         return doctor()
@@ -495,6 +540,8 @@ def main(argv: list[str] | None = None) -> int:
             follow_up=args.follow_up,
             echo=args.echo,
         )
+    if args.cmd == "ui":
+        return cmd_ui(demo=args.demo, wizard=args.wizard, settings=args.settings)
     parser.print_help()
     return 0
 

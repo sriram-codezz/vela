@@ -1,0 +1,257 @@
+"""Separate-process PySide6 application entry point (`python -m vela ui`).
+
+Wires together `OrbOverlay`, `VelaTrayIcon`, `IpcBridge`, `SettingsDialog`,
+`FirstRunWizard`, and a smooth `--demo` cycle so users can preview the monochrome
+orb immediately without starting the voice service.
+"""
+
+from __future__ import annotations
+
+import math
+import signal
+import sys
+from pathlib import Path
+from typing import Any
+
+from vela.service.state import AssistantState
+
+PYSIDE6_INSTALL_HINT = 'PySide6 is not installed. Install UI extras with:\n  pip install -e ".[ui]"'
+
+
+def is_pyside6_available() -> bool:
+    try:
+        import PySide6  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+def _demo_phase_level(state: AssistantState, elapsed_s: float) -> float:
+    """Return a smooth synthetic voice envelope in [0.0, 1.0] for demo mode."""
+    if state == AssistantState.LISTENING:
+        wave = 0.45 + 0.30 * math.sin(elapsed_s * 6.5) + 0.18 * math.sin(elapsed_s * 14.0)
+        return max(0.05, min(1.0, wave))
+    if state == AssistantState.SPEAKING:
+        wave = 0.55 + 0.25 * math.sin(elapsed_s * 8.0) + 0.15 * math.cos(elapsed_s * 17.0)
+        return max(0.10, min(1.0, wave))
+    if state == AssistantState.CONFIRMING:
+        wave = 0.28 + 0.22 * math.sin(elapsed_s * 4.5)
+        return max(0.05, min(0.65, wave))
+    return 0.0
+
+
+def run_ui(
+    demo: bool = False,
+    open_wizard: bool = False,
+    open_settings: bool = False,
+    *,
+    connection_file: Path | None = None,
+) -> int:
+    """Launch the separate-process PySide6 tray + monochrome orb overlay app."""
+    if not is_pyside6_available():
+        print(PYSIDE6_INSTALL_HINT, file=sys.stderr)
+        return 1
+
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication, QSystemTrayIcon
+
+    from .ipc_bridge import IpcBridge
+    from .overlay import OrbOverlay
+    from .settings import SettingsDialog
+    from .theme import VELA_DARK_QSS
+    from .tray import VelaTrayIcon
+    from .wizard import FirstRunWizard
+
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication(sys.argv[:1])
+    assert isinstance(app, QApplication)
+    app.setApplicationName("Vela")
+    app.setQuitOnLastWindowClosed(False)
+    app.setStyleSheet(VELA_DARK_QSS)
+
+    overlay = OrbOverlay()
+    tray = VelaTrayIcon()
+
+    orb_visible = {"value": True}
+    active_dialogs: dict[str, Any] = {"settings": None, "wizard": None}
+
+    def _show_orb() -> None:
+        orb_visible["value"] = True
+        overlay.show_orb()
+        tray.set_orb_visible(True)
+
+    def _hide_orb() -> None:
+        orb_visible["value"] = False
+        overlay.hide_orb()
+        tray.set_orb_visible(False)
+
+    def _toggle_orb() -> None:
+        if orb_visible["value"]:
+            _hide_orb()
+        else:
+            _show_orb()
+
+    def _open_settings() -> None:
+        existing = active_dialogs["settings"]
+        if existing is not None and existing.isVisible():
+            existing.raise_()
+            existing.activateWindow()
+            return
+        dlg = SettingsDialog()
+        active_dialogs["settings"] = dlg
+        dlg.finished.connect(lambda _res: active_dialogs.__setitem__("settings", None))
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _open_wizard() -> None:
+        existing = active_dialogs["wizard"]
+        if existing is not None and existing.isVisible():
+            existing.raise_()
+            existing.activateWindow()
+            return
+        wiz = FirstRunWizard()
+        active_dialogs["wizard"] = wiz
+        wiz.finished.connect(lambda _res: active_dialogs.__setitem__("wizard", None))
+        wiz.show()
+        wiz.raise_()
+        wiz.activateWindow()
+
+    overlay.settings_requested.connect(_open_settings)
+    overlay.dismiss_requested.connect(_hide_orb)
+    tray.toggle_orb_requested.connect(_toggle_orb)
+    tray.settings_requested.connect(_open_settings)
+    tray.wizard_requested.connect(_open_wizard)
+
+    bridge: IpcBridge | None = None
+    demo_timer: QTimer | None = None
+
+    if demo:
+        # Scripted cycle: idle -> listening -> thinking -> speaking -> confirming -> idle.
+        demo_steps: list[tuple[AssistantState, float]] = [
+            (AssistantState.IDLE, 2.0),
+            (AssistantState.LISTENING, 3.2),
+            (AssistantState.THINKING, 1.8),
+            (AssistantState.SPEAKING, 3.2),
+            (AssistantState.CONFIRMING, 3.2),
+        ]
+        demo_state: dict[str, Any] = {
+            "index": 0,
+            "elapsed": 0.0,
+            "entered": False,
+            "transcript_sent": False,
+        }
+
+        def _apply_demo_step(step_idx: int) -> None:
+            st, _ = demo_steps[step_idx]
+            demo_state["index"] = step_idx
+            demo_state["elapsed"] = 0.0
+            demo_state["entered"] = True
+            demo_state["transcript_sent"] = False
+            overlay.set_state(st, follow_up=False)
+            tray.set_state(st, follow_up=False)
+            if st == AssistantState.SPEAKING:
+                overlay.set_reply("Opening Firefox and turning the volume up.")
+            elif st == AssistantState.CONFIRMING:
+                overlay.set_confirmation("Say yes to move old_report.pdf to Trash.")
+            elif st == AssistantState.IDLE:
+                overlay.set_audio_level(0.0)
+
+        def _tick_demo() -> None:
+            if not demo_state["entered"]:
+                _apply_demo_step(0)
+                return
+            step_idx = int(demo_state["index"])
+            st, duration = demo_steps[step_idx]
+            elapsed = float(demo_state["elapsed"]) + 0.05
+            demo_state["elapsed"] = elapsed
+
+            if (
+                st == AssistantState.LISTENING
+                and not demo_state["transcript_sent"]
+                and elapsed >= 1.2
+            ):
+                demo_state["transcript_sent"] = True
+                overlay.set_transcript(
+                    "Open Firefox and turn volume up",
+                    "பயர்பாக்ஸ் ஓபன் பண்ணு",
+                )
+
+            overlay.set_audio_level(_demo_phase_level(st, elapsed))
+
+            if elapsed >= duration:
+                _apply_demo_step((step_idx + 1) % len(demo_steps))
+
+        tray.set_connected(True)
+        tray.wake_requested.connect(lambda: (_show_orb(), _apply_demo_step(1)))
+        demo_timer = QTimer()
+        demo_timer.setInterval(50)
+        demo_timer.timeout.connect(_tick_demo)
+        _apply_demo_step(0)
+        demo_timer.start()
+    else:
+        bridge = IpcBridge(connection_file=connection_file)
+
+        def _on_state(state: AssistantState, follow_up: bool) -> None:
+            overlay.set_state(state, follow_up=follow_up)
+            tray.set_state(state, follow_up=follow_up)
+            if state != AssistantState.IDLE and not orb_visible["value"]:
+                _show_orb()
+
+        bridge.state_changed.connect(_on_state)
+        bridge.confirmation_requested.connect(overlay.set_confirmation)
+        bridge.audio_level_changed.connect(overlay.set_audio_level)
+        bridge.transcript_received.connect(overlay.set_transcript)
+        bridge.reply_received.connect(overlay.set_reply)
+        bridge.error_received.connect(overlay.set_error)
+        bridge.connected_changed.connect(tray.set_connected)
+
+        def _on_wake() -> None:
+            _show_orb()
+            if not bridge.trigger_wake():
+                overlay.set_error("Voice service is not running. Start it with: python -m vela run")
+
+        tray.wake_requested.connect(_on_wake)
+        bridge.start()
+
+    def _quit_ui() -> None:
+        # Decision Q13: Quit UI exits only this Qt process; background voice service keeps running.
+        if demo_timer is not None:
+            demo_timer.stop()
+        if bridge is not None:
+            bridge.stop()
+        tray.hide()
+        overlay.hide_orb()
+        app.quit()
+
+    tray.quit_ui_requested.connect(_quit_ui)
+
+    if QSystemTrayIcon.isSystemTrayAvailable():
+        tray.show()
+    _show_orb()
+
+    if open_wizard:
+        QTimer.singleShot(0, _open_wizard)
+    if open_settings:
+        QTimer.singleShot(0, _open_settings)
+
+    # Allow Ctrl+C from a terminal to exit the Qt event loop cleanly.
+    sig_timer = QTimer()
+    sig_timer.setInterval(200)
+    sig_timer.timeout.connect(lambda: None)
+    sig_timer.start()
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, lambda *_args: _quit_ui())
+
+    try:
+        return int(app.exec())
+    finally:
+        sig_timer.stop()
+        if demo_timer is not None:
+            demo_timer.stop()
+        if bridge is not None:
+            bridge.stop()
+        tray.hide()
+        signal.signal(signal.SIGINT, prev_sigint)

@@ -9,6 +9,7 @@ broadcasts — with zero audio or transcripts written to disk.
 from __future__ import annotations
 
 import re
+import threading
 import time
 from collections.abc import Callable
 from typing import Any
@@ -173,6 +174,8 @@ class VoiceService:
         self._paused_players: list[str] = []
         self._last_activity = self._clock()
         self._wake_beep = make_beep()
+        self._audio_level_frame_counter = 0
+        self._pending_wake = threading.Event()
 
     @property
     def vad_threshold(self) -> float:
@@ -209,6 +212,7 @@ class VoiceService:
         if wav.size == 0:
             self._emit("error", message="TTS produced empty audio; nothing to play.")
             return
+        self._emit("audio_level", level=0.75)
         try:
             self._play(wav, sr)
         except Exception as exc:  # noqa: BLE001
@@ -216,6 +220,50 @@ class VoiceService:
             if not msg.lower().startswith("audio playback failed"):
                 msg = f"Audio playback failed: {msg}"
             self._emit("error", message=msg)
+        finally:
+            self._emit("audio_level", level=0.0)
+
+    def handle_ipc_command(self, cmd: dict[str, Any]) -> dict[str, Any]:
+        """Handle a command sent by a local UI client over IPC (runs on IPC thread)."""
+        action = str(cmd.get("cmd", "")).strip().lower()
+        if action == "status":
+            return {
+                "type": "status",
+                "ok": True,
+                "state": self.state.value,
+                "in_follow_up": self.in_follow_up,
+            }
+        if action == "trigger_wake":
+            if self.state != AssistantState.IDLE:
+                return {
+                    "type": "ack",
+                    "cmd": "trigger_wake",
+                    "ok": False,
+                    "queued": False,
+                    "reason": "not_idle",
+                    "state": self.state.value,
+                }
+            self._pending_wake.set()
+            return {
+                "type": "ack",
+                "cmd": "trigger_wake",
+                "ok": True,
+                "queued": True,
+                "state": self.state.value,
+            }
+        return {
+            "type": "error",
+            "ok": False,
+            "error": f"unknown command: {action or '<empty>'}",
+            "state": self.state.value,
+        }
+
+    def consume_pending_wake(self) -> bool:
+        """Consume a queued IPC wake request on the main audio loop thread."""
+        if not self._pending_wake.is_set():
+            return False
+        self._pending_wake.clear()
+        return self.trigger_wake()
 
     def trigger_wake(self) -> bool:
         """Transition IDLE -> LISTENING unless screen is locked."""
@@ -234,6 +282,7 @@ class VoiceService:
         self._stt.preload_async()
         self.in_follow_up = False
         self._collector.reset()
+        self._audio_level_frame_counter = 0
         self.last_vad_prob = 0.0
         self._set_state(AssistantState.LISTENING)
         try:
@@ -246,6 +295,7 @@ class VoiceService:
         """Stay in LISTENING for a quiet follow-up window without replaying the wake chime."""
         self.in_follow_up = True
         self._collector.reset(no_speech_timeout_s=self.follow_up_s)
+        self._audio_level_frame_counter = 0
         self.last_vad_prob = 0.0
         self._last_activity = self._clock()
         self._set_state(AssistantState.LISTENING, follow_up=True)
@@ -261,6 +311,7 @@ class VoiceService:
             self.in_follow_up = False
             self._platform.set_self_priority(Priority.BACKGROUND)
             self._wake.reset()
+            self._audio_level_frame_counter = 0
             self.last_vad_prob = 0.0
             self._last_activity = self._clock()
             self._set_state(AssistantState.IDLE)
@@ -376,6 +427,7 @@ class VoiceService:
                             )
                             self._speak(reply, set_speaking_state=False)
                             self._collector.reset()
+                            self._audio_level_frame_counter = 0
                             self.last_vad_prob = 0.0
                             self._last_activity = self._clock()
                     else:
@@ -416,6 +468,8 @@ class VoiceService:
         Returns the spoken reply string whenever a full turn finishes, else None.
         """
         if self.state == AssistantState.IDLE:
+            if self.consume_pending_wake():
+                return None
             if self._router is not None:
                 self._router.timer_manager.poll()
             score = self._wake.feed(frame_512)
@@ -427,6 +481,11 @@ class VoiceService:
             return None
 
         if self.state in (AssistantState.LISTENING, AssistantState.CONFIRMING):
+            if self._audio_level_frame_counter % 2 == 0:
+                rms = float(np.sqrt(np.mean(np.square(np.asarray(frame_512, dtype=np.float32)))))
+                level = min(1.0, max(0.0, rms * 10.0))
+                self._emit("audio_level", level=round(level, 4))
+            self._audio_level_frame_counter += 1
             done = self._collector.feed_frame(frame_512)
             self.last_vad_prob = self._collector.last_prob
             if done:
