@@ -1,0 +1,76 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows Installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install runtime and packaging dependencies
+        run: python -m pip install -e ".[audio,speech,ui,windows]" pyinstaller pillow
+      - name: Build single-package Windows installer
+        shell: pwsh
+        run: ./packaging/windows/build_installer.ps1
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vela-windows-installer
+          path: dist/Vela-*-Setup.exe
+
+  build-linux:
+    name: Build Linux Packages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install runtime and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb-cursor0
+          python -m pip install -e ".[audio,speech,ui]" pyinstaller
+      - name: Freeze standalone binary and build .deb
+        run: |
+          pyinstaller --noconfirm packaging/pyinstaller/vela.spec
+          ./packaging/linux/build_deb.sh
+      - name: Upload Linux .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vela-linux-deb
+          path: dist/vela_*_amd64.deb
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-artifacts/*

@@ -88,16 +88,18 @@ Run on Windows with Python 3.12 and [Inno Setup 6](https://jrsoftware.org/isinfo
    python -m venv .venv
    .venv\Scripts\pip install -e ".[audio,speech,ui,windows]" pyinstaller pillow
    ```
-2. Freeze the standalone directory bundle (`dist\vela\vela.exe` + `dist\vela\vela-service.exe`):
-   ```powershell
-   .venv\Scripts\pyinstaller --noconfirm packaging\pyinstaller\vela.spec
-   ```
-3. Compile the Inno Setup installer:
+2. Build the single-package Windows installer with one command (freezes `dist\vela\`, verifies zero PyTorch/NeMo files, compiles `Vela-<version>-Setup.exe`, and writes `dist\SHA256SUMS.txt`):
    ```powershell
    # Small online installer (downloads ONNX models on first run)
-   iscc packaging\windows\vela.iss
+   .\packaging\windows\build_installer.ps1
 
    # Offline-full installer (bundles pre-downloaded ONNX models into %LOCALAPPDATA%\vela\models)
+   .\packaging\windows\build_installer.ps1 -OfflineFull
+   ```
+   Or invoke PyInstaller and Inno Setup manually:
+   ```powershell
+   .venv\Scripts\pyinstaller --noconfirm packaging\pyinstaller\vela.spec
+   iscc packaging\windows\vela.iss
    iscc /DOFFLINE_FULL /DModelsSourceDir="%LOCALAPPDATA%\vela\models" packaging\windows\vela.iss
    ```
 
@@ -105,10 +107,12 @@ Output:
 - `dist\Vela-<version>-Setup.exe`
 - `dist\Vela-<version>-offline-full-Setup.exe`
 
-Installer behavior:
+Installer & update behavior:
 - Uses `PrivilegesRequired=lowest` — installs per-user into `%LOCALAPPDATA%\Programs\Vela` with **zero UAC / administrator prompts**.
-- Creates a Start Menu shortcut, optional Desktop icon, and an enabled-by-default **"Start Vela at Windows login"** entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
-- Launches Vela (`vela.exe start`) automatically at the end of installation.
+- Creates a Start Menu shortcut, optional Desktop icon, and an enabled-by-default **"Start Vela at Windows login"** entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`"...\Vela\vela.exe" start`).
+- Launches Vela (`vela.exe start`) automatically at the end of installation (and after silent upgrades).
+- **Future-proof in-place updates**: uses a fixed `AppId`, stops running `vela.exe`/`vela-service.exe` cleanly before upgrading, clears stale `_internal` binaries, and preserves user config (`%APPDATA%\vela`) and downloaded ONNX models (`%LOCALAPPDATA%\vela\models`).
+- Users can check for and install updates from **Settings → Updates → Check for Updates** or `vela update --install` (downloads from GitHub Releases and verifies `SHA256SUMS.txt`). Pushing a `v*` git tag automatically builds and publishes Windows + Linux installers via `.github/workflows/release.yml`.
 
 ---
 

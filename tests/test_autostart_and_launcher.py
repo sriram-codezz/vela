@@ -26,10 +26,16 @@ from vela.service.autostart import (
     autostart_status,
     disable_autostart,
     enable_autostart,
+    render_windows_run_command,
     resolve_pythonw,
 )
 from vela.service.ipc import IpcServer
-from vela.service.launcher import ensure_service_running, is_service_running, start_app
+from vela.service.launcher import (
+    build_service_command,
+    ensure_service_running,
+    is_service_running,
+    start_app,
+)
 from vela.ui import settings as settings_mod
 
 
@@ -548,3 +554,25 @@ def test_settings_dialog_autostart_checkbox_toggles_on_save(tmp_path: Path, monk
         assert state["calls"] == ["enable", "disable"]
     finally:
         dlg.close()
+
+
+def test_frozen_windows_exe_autostart_and_service_commands(tmp_path: Path):
+    install_dir = tmp_path / "Vela"
+    install_dir.mkdir()
+    vela_exe = install_dir / "vela.exe"
+    service_exe = install_dir / "vela-service.exe"
+    vela_exe.write_bytes(b"MZ")
+    service_exe.write_bytes(b"MZ")
+
+    # Frozen autostart registers `"<path>\vela.exe" start`, never `-m vela start`
+    reg_cmd = render_windows_run_command(vela_exe)
+    assert reg_cmd == f'"{vela_exe}" start'
+    assert "-m vela" not in reg_cmd
+
+    # Frozen launcher spawns sibling `vela-service.exe` directly
+    svc_cmd = build_service_command(vela_exe, platform="win32")
+    assert svc_cmd == [str(service_exe)]
+
+    # Falls back to `[vela.exe, "run"]` if sibling service binary is absent
+    service_exe.unlink()
+    assert build_service_command(vela_exe, platform="win32") == [str(vela_exe), "run"]
