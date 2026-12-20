@@ -106,6 +106,14 @@ def test_windows_inno_setup_script_rules_and_offline_full() -> None:
     assert "postinstall" in text
     assert "#ifdef OFFLINE_FULL" in text
     assert "{localappdata}\\vela\\models" in text
+    # Future-proof in-place upgrades: clean stale _internal and stop running Vela
+    assert "[InstallDelete]" in text
+    assert "{app}\\_internal" in text
+    assert "PrepareToInstall" in text
+    assert "VersionInfoVersion=" in text
+    assert (ASSETS_DIR / "vela-icon.ico").is_file()
+    assert (WINDOWS_DIR / "build_installer.ps1").is_file()
+    assert (REPO_ROOT / ".github" / "workflows" / "release.yml").is_file()
 
 
 def test_linux_systemd_service_template_keys() -> None:

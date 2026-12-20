@@ -13,7 +13,7 @@ from vela.__main__ import main
 
 def run() -> int:
     args = sys.argv[1:]
-    if not args or args[0].startswith("-"):
+    if not args or (args[0].startswith("-") and args[0] not in ("-h", "--help", "--version")):
         args = ["start", *args]
     return main(args)
 

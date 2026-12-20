@@ -18,10 +18,38 @@ from typing import Any
 
 from vela.config import user_config_dir
 
-from .autostart import resolve_pythonw
+from .autostart import is_frozen_executable, resolve_pythonw
 from .ipc import IpcClient
 
 Spawner = Callable[[Sequence[str]], Any]
+
+
+def build_service_command(
+    python_exe: str | Path | None = None,
+    *,
+    platform: str | None = None,
+    frozen: bool | None = None,
+) -> list[str]:
+    """Return the argv used to launch the background voice service.
+
+    When running inside a PyInstaller bundle (`vela.exe` / `vela`), spawns the
+    sibling `vela-service.exe` / `vela-service` binary directly instead of
+    passing `-m vela run` to the frozen executable.
+    """
+    plat = (sys.platform if platform is None else platform).strip().lower()
+    raw_exe = Path(python_exe) if python_exe is not None else Path(sys.executable)
+    if is_frozen_executable(raw_exe, frozen=frozen):
+        svc_name = "vela-service.exe" if plat in ("win32", "windows") else "vela-service"
+        sibling = raw_exe.with_name(svc_name)
+        if sibling.is_file():
+            return [str(sibling)]
+        return [str(raw_exe), "run"]
+
+    if plat in ("win32", "windows"):
+        exe = resolve_pythonw(raw_exe)
+    else:
+        exe = raw_exe
+    return [str(exe), "-m", "vela", "run"]
 
 
 def default_connection_file() -> Path:
@@ -105,12 +133,7 @@ def ensure_service_running(
         return True
 
     plat = (sys.platform if platform is None else platform).strip().lower()
-    if plat in ("win32", "windows"):
-        exe = resolve_pythonw(python_exe)
-    else:
-        exe = Path(python_exe) if python_exe is not None else Path(sys.executable)
-
-    cmd = [str(exe), "-m", "vela", "run"]
+    cmd = build_service_command(python_exe=python_exe, platform=plat)
     try:
         if spawner is not None:
             spawner(cmd)
@@ -132,6 +155,18 @@ def ensure_service_running(
     return False
 
 
+def needs_first_run_setup(models_dir: Path | None = None) -> bool:
+    """Return True when required core ONNX models have not been downloaded yet."""
+    from vela.speech.models import MODELS, default_models_dir, is_model_installed
+
+    target = models_dir if models_dir is not None else default_models_dir()
+    return any(
+        not is_model_installed(MODELS[mid], target)
+        for mid in ("wake_hey_jarvis", "vad", "tts_en")
+        if mid in MODELS
+    )
+
+
 def start_app(
     open_wizard: bool = False,
     open_settings: bool = False,
@@ -140,12 +175,13 @@ def start_app(
     wait_s: float = 4.0,
 ) -> int:
     """Ensure the voice service is running, then launch the tray + orb UI."""
-    ensure_service_running(connection_file, wait_s=wait_s)
+    service_ok = ensure_service_running(connection_file, wait_s=wait_s)
+    should_open_wizard = open_wizard or (not service_ok and needs_first_run_setup())
     from vela.ui.app import run_ui
 
     return run_ui(
         demo=False,
-        open_wizard=open_wizard,
+        open_wizard=should_open_wizard,
         open_settings=open_settings,
         connection_file=connection_file,
     )

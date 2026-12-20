@@ -19,11 +19,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import tomllib
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from vela import __version__
 from vela.config import load_config, user_config_dir
 from vela.service.autostart import (
     AutostartStatus,
@@ -33,6 +35,12 @@ from vela.service.autostart import (
 )
 from vela.speech.models import MODELS, default_models_dir, is_model_installed
 from vela.speech.speaker import default_voiceprint_path, load_voiceprint
+from vela.update import (
+    UpdateInfo,
+    check_for_update,
+    download_and_verify_update,
+    launch_update_installer,
+)
 
 try:
     from PySide6.QtCore import Qt, Signal
@@ -339,18 +347,26 @@ def apply_autostart_toggle(
 
 
 def launch_enroll_process() -> tuple[bool, str]:
-    """Open an interactive terminal running `python -m vela enroll` without blocking Qt."""
-    cmd = [sys.executable, "-m", "vela", "enroll"]
+    """Open an interactive terminal running `vela enroll` without blocking Qt."""
+    exe = Path(sys.executable)
+    is_frozen = bool(getattr(sys, "frozen", False)) or exe.name.lower() in ("vela.exe", "vela")
+    if is_frozen:
+        svc_name = "vela-service.exe" if sys.platform == "win32" else "vela-service"
+        sibling = exe.with_name(svc_name)
+        target_exe = sibling if sibling.is_file() else exe
+        cmd = [str(target_exe), "enroll"]
+        shell_display = f'"{target_exe}" enroll'
+    else:
+        cmd = [sys.executable, "-m", "vela", "enroll"]
+        shell_display = f"{shutil.which(sys.executable) or sys.executable} -m vela enroll"
+
     try:
         if sys.platform == "win32":
             flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
             subprocess.Popen(cmd, creationflags=flags)  # noqa: S603
             return True, "Launched owner voiceprint enrollment in a new console window."
 
-        shell_cmd = (
-            f"{shutil.which(sys.executable) or sys.executable} -m vela enroll; "
-            'echo ""; read -p "Press Enter to close..." _'
-        )
+        shell_cmd = f'{shell_display}; echo ""; read -p "Press Enter to close..." _'
         terminals: list[list[str]] = [
             ["x-terminal-emulator", "-e", "bash", "-lc", shell_cmd],
             ["gnome-terminal", "--", "bash", "-lc", shell_cmd],
@@ -364,8 +380,7 @@ def launch_enroll_process() -> tuple[bool, str]:
                 return True, f"Launched enrollment in {argv[0]}."
         return (
             False,
-            "No terminal emulator found. Run this command in a terminal:\n"
-            f"  {sys.executable} -m vela enroll",
+            f"No terminal emulator found. Run this command in a terminal:\n  {shell_display}",
         )
     except OSError as exc:
         return False, f"Could not launch enrollment: {exc}"
@@ -377,6 +392,8 @@ if HAS_PYSIDE6:
         """Dark monochrome settings dialog writing clean overrides to `config.toml`."""
 
         settings_saved = Signal(dict)
+        _update_checked = Signal(object)
+        _update_installed = Signal(bool, str)
 
         def __init__(
             self,
@@ -387,6 +404,7 @@ if HAS_PYSIDE6:
             autostart_status_fn: Callable[[], AutostartStatus] | None = None,
             enable_autostart_fn: Callable[[], AutostartStatus] | None = None,
             disable_autostart_fn: Callable[[], AutostartStatus] | None = None,
+            check_update_fn: Callable[[], UpdateInfo] | None = None,
             parent: QWidget | None = None,
         ) -> None:
             super().__init__(parent)
@@ -396,7 +414,11 @@ if HAS_PYSIDE6:
             self._autostart_status_fn = autostart_status_fn or autostart_status
             self._enable_autostart_fn = enable_autostart_fn or enable_autostart
             self._disable_autostart_fn = disable_autostart_fn or disable_autostart
+            self._check_update_fn = check_update_fn or check_for_update
             self._initial_autostart = False
+            self._latest_update: UpdateInfo | None = None
+            self._update_checked.connect(self._on_update_checked)
+            self._update_installed.connect(self._on_update_installed)
 
             self.setWindowTitle("Vela Settings")
             self.setMinimumWidth(480)
@@ -510,6 +532,21 @@ if HAS_PYSIDE6:
             startup_layout.addWidget(self._autostart_check)
             root.addWidget(startup_box)
 
+            # --- Updates ---
+            updates_box = QGroupBox("Updates", self)
+            updates_layout = QHBoxLayout(updates_box)
+            self._update_label = QLabel(f"Vela v{__version__}", updates_box)
+            self._update_label.setStyleSheet("color: #d8d8e0;")
+            self._check_update_btn = QPushButton("Check for Updates", updates_box)
+            self._check_update_btn.clicked.connect(self._on_check_updates_clicked)
+            self._install_update_btn = QPushButton("Download && Install", updates_box)
+            self._install_update_btn.setVisible(False)
+            self._install_update_btn.clicked.connect(self._on_install_update_clicked)
+            updates_layout.addWidget(self._update_label, 1)
+            updates_layout.addWidget(self._check_update_btn)
+            updates_layout.addWidget(self._install_update_btn)
+            root.addWidget(updates_box)
+
             # --- Note + Buttons ---
             note = QLabel(
                 "Changes are saved to config.toml. API keys are never stored in config files.",
@@ -539,6 +576,53 @@ if HAS_PYSIDE6:
             ok, msg = launch_enroll_process()
             if not ok:
                 QMessageBox.information(self, "Enroll Owner Voice", msg)
+
+        def _on_check_updates_clicked(self) -> None:
+            self._check_update_btn.setEnabled(False)
+            self._install_update_btn.setVisible(False)
+            self._update_label.setText(f"Vela v{__version__} — checking...")
+
+            def _worker() -> None:
+                info = self._check_update_fn()
+                self._update_checked.emit(info)
+
+            threading.Thread(target=_worker, name="vela-update-check", daemon=True).start()
+
+        def _on_update_checked(self, info: UpdateInfo) -> None:
+            self._check_update_btn.setEnabled(True)
+            self._latest_update = info
+            if info.error:
+                self._update_label.setText(f"Vela v{info.current_version} — {info.error}")
+            elif info.update_available:
+                self._update_label.setText(
+                    f"Update available: v{info.current_version} → v{info.latest_version}"
+                )
+                self._install_update_btn.setVisible(bool(info.download_url))
+            else:
+                self._update_label.setText(f"Vela v{info.current_version} — up to date")
+
+        def _on_install_update_clicked(self) -> None:
+            info = self._latest_update
+            if info is None or not info.download_url:
+                return
+            self._install_update_btn.setEnabled(False)
+            self._update_label.setText(f"Downloading {info.asset_name}...")
+
+            def _worker() -> None:
+                try:
+                    installer = download_and_verify_update(info)
+                    ok, msg = launch_update_installer(installer)
+                except (OSError, ValueError) as exc:
+                    ok, msg = False, str(exc)
+                self._update_installed.emit(ok, msg)
+
+            threading.Thread(target=_worker, name="vela-update-download", daemon=True).start()
+
+        def _on_update_installed(self, ok: bool, msg: str) -> None:
+            self._install_update_btn.setEnabled(True)
+            self._update_label.setText(msg)
+            if not ok:
+                QMessageBox.warning(self, "Vela Update", msg)
 
         def collect_overrides(self) -> dict[str, Any]:
             raw_dev = self._mic_combo.currentData()

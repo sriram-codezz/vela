@@ -216,7 +216,24 @@ def run_ui(
             return
         wiz = FirstRunWizard()
         active_dialogs["wizard"] = wiz
-        wiz.finished.connect(lambda _res: active_dialogs.__setitem__("wizard", None))
+
+        def _on_wizard_finished(_res: int) -> None:
+            active_dialogs["wizard"] = None
+            if not demo:
+                import threading
+
+                from vela.service.launcher import ensure_service_running, needs_first_run_setup
+
+                if not needs_first_run_setup():
+                    threading.Thread(
+                        target=ensure_service_running,
+                        args=(connection_file,),
+                        kwargs={"wait_s": 0.0},
+                        name="vela-start-service",
+                        daemon=True,
+                    ).start()
+
+        wiz.finished.connect(_on_wizard_finished)
         wiz.show()
         wiz.raise_()
         wiz.activateWindow()
@@ -309,7 +326,9 @@ def run_ui(
         def _on_wake() -> None:
             lifecycle.show_orb()
             if not bridge.trigger_wake():
-                overlay.set_error("Voice service is not running. Start it with: python -m vela run")
+                overlay.set_error(
+                    "Voice service is not running yet. Open Setup Wizard from the tray."
+                )
 
         tray.wake_requested.connect(_on_wake)
         bridge.start()

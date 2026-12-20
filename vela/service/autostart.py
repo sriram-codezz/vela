@@ -188,9 +188,26 @@ def render_app_menu_desktop(python_exe: str | Path, *, icon: str | Path | None =
     )
 
 
-def render_windows_run_command(python_exe: str | Path | None = None) -> str:
-    """Render the `HKCU\\...\\Run\\Vela` command string using `pythonw.exe` when available."""
-    exe = resolve_pythonw(python_exe)
+def is_frozen_executable(exe: str | Path | None = None, *, frozen: bool | None = None) -> bool:
+    """Return True when launching a standalone frozen `vela` / `vela.exe` binary."""
+    if frozen is not None:
+        return bool(frozen)
+    target = Path(exe) if exe is not None else Path(sys.executable)
+    if target.name.lower() in ("vela.exe", "vela"):
+        return True
+    return bool(getattr(sys, "frozen", False)) and target == Path(sys.executable)
+
+
+def render_windows_run_command(
+    python_exe: str | Path | None = None,
+    *,
+    frozen: bool | None = None,
+) -> str:
+    """Render the `HKCU\\...\\Run\\Vela` command string for frozen `.exe` or `pythonw.exe`."""
+    raw_exe = Path(python_exe) if python_exe is not None else Path(sys.executable)
+    if is_frozen_executable(raw_exe, frozen=frozen):
+        return f'"{raw_exe}" start'
+    exe = resolve_pythonw(raw_exe)
     return f'"{exe}" -m vela start'
 
 

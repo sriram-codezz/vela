@@ -484,6 +484,41 @@ def cmd_autostart(action: str) -> int:
     return 0
 
 
+def cmd_update(*, install: bool = False, silent: bool = False) -> int:
+    from .update import check_for_update, download_and_verify_update, launch_update_installer
+
+    info = check_for_update()
+    if info.error:
+        print(f"Vela {info.current_version}: {info.error}")
+        return 0
+    if not info.update_available:
+        print(f"Vela {info.current_version} is up to date (latest: {info.latest_version}).")
+        return 0
+
+    print(f"Update available: Vela {info.current_version} -> {info.latest_version}")
+    print(f"Release page: {info.release_url}")
+    if not install:
+        if info.asset_name:
+            print(f"Installer: {info.asset_name}")
+            print("Run `vela update --install` to download and upgrade in place.")
+        return 0
+
+    if not info.download_url:
+        print("No prebuilt installer for this platform on the latest release.")
+        return 1
+
+    print(f"Downloading {info.asset_name}...")
+    try:
+        installer = download_and_verify_update(info)
+    except (OSError, ValueError) as exc:
+        print(f"Update failed: {exc}")
+        return 1
+
+    ok, msg = launch_update_installer(installer, silent=silent)
+    print(msg)
+    return 0 if ok else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="vela")
     parser.add_argument("--version", action="version", version=f"vela {__version__}")
@@ -568,6 +603,21 @@ def main(argv: list[str] | None = None) -> int:
         help="autostart action to perform",
     )
 
+    p_update = sub.add_parser(
+        "update",
+        help="check GitHub Releases for a newer version and optionally install it",
+    )
+    p_update.add_argument(
+        "--install",
+        action="store_true",
+        help="download, verify SHA-256, and launch the installer to upgrade in place",
+    )
+    p_update.add_argument(
+        "--silent",
+        action="store_true",
+        help="pass /SILENT to the Windows installer during in-place upgrade",
+    )
+
     args = parser.parse_args(argv)
     if args.cmd == "doctor":
         return doctor()
@@ -596,6 +646,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_start(wizard=args.wizard, settings=args.settings)
     if args.cmd == "autostart":
         return cmd_autostart(args.action)
+    if args.cmd == "update":
+        return cmd_update(install=args.install, silent=args.silent)
     parser.print_help()
     return 0
 
