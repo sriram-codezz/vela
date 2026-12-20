@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 from vela.audio.playback import make_beep
+from vela.audio.preprocess import StreamingHighPass, resample_mono
 from vela.audio.vad import VAD_FRAME_SAMPLES, UtteranceCollector
 from vela.platform.base import Priority
 from vela.platform.fake import FakePlatform
@@ -249,6 +250,19 @@ def test_voice_service_ignores_wake_when_screen_locked():
     assert svc.state == AssistantState.IDLE
     assert not stt.preloaded
     assert plat.calls == []
+
+
+def test_streaming_highpass_and_resample():
+    hpf = StreamingHighPass(alpha=0.95)
+    # Constant DC offset decays to ~0 across 2 frames.
+    _ = hpf.process(np.full(512, 0.05, dtype=np.float32))
+    second = hpf.process(np.full(512, 0.05, dtype=np.float32))
+    assert abs(float(np.mean(second))) < 1e-4
+
+    # 48 kHz -> 16 kHz resampling produces 1/3 sample count.
+    x48 = np.linspace(-1.0, 1.0, 1536, dtype=np.float32)
+    x16 = resample_mono(x48, 48000, 16000)
+    assert len(x16) == 512
 
 
 def test_echo_handler_fallbacks():

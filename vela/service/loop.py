@@ -81,6 +81,7 @@ class VoiceService:
         )
 
         self.state = AssistantState.IDLE
+        self.last_wake_score = 0.0
         self._paused_players: list[str] = []
         self._last_activity = self._clock()
         self._wake_beep = make_beep()
@@ -158,6 +159,7 @@ class VoiceService:
         """
         if self.state == AssistantState.IDLE:
             score = self._wake.feed(frame_512)
+            self.last_wake_score = score
             if score >= self.wake_threshold:
                 self.trigger_wake()
                 return None
