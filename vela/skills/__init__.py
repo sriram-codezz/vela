@@ -1,1 +1,6 @@
-"""One module per skill: apps, system, media, files, timers, web (phase 3)."""
+"""Skill modules: apps, system, media, files, and timers (Phase 3)."""
+
+from . import apps, files, media, system, timers
+from .timers import TimerEntry, TimerManager
+
+__all__ = ["apps", "files", "media", "system", "timers", "TimerEntry", "TimerManager"]
