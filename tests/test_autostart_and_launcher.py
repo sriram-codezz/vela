@@ -67,8 +67,8 @@ def test_linux_autostart_enable_status_disable(tmp_path: Path):
             return subprocess.CompletedProcess(cmd, 1, stdout="disabled\n", stderr="")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-    py_exe = tmp_path / "venv" / "bin" / "python"
-    icon_svg = tmp_path / "packaging" / "assets" / "vela-icon.svg"
+    py_exe = "/home/tester/vela/.venv/bin/python"
+    icon_svg = "/home/tester/vela/packaging/assets/vela-icon.svg"
 
     st_before = autostart_status(platform="linux", home=tmp_path, runner=fake_runner)
     assert st_before.enabled is False
@@ -130,7 +130,7 @@ def test_linux_autostart_enable_status_disable(tmp_path: Path):
 
 
 def test_linux_autostart_handles_missing_or_headless_systemd(tmp_path: Path):
-    py_exe = tmp_path / "my venv" / "bin" / "python"
+    py_exe = "/home/tester/my venv/bin/python"
 
     # Case 1: systemctl binary missing (runner returns None)
     st_missing = enable_autostart(

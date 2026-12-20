@@ -238,7 +238,7 @@ def enable_autostart(
 ) -> AutostartStatus:
     """Enable user-level automatic startup at login (no admin/sudo required)."""
     plat = _normalize_platform(platform)
-    exe = Path(python_exe) if python_exe is not None else Path(sys.executable)
+    exe: str | Path = python_exe if python_exe is not None else Path(sys.executable)
 
     if plat == "linux":
         run = runner or _default_runner
