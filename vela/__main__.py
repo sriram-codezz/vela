@@ -54,12 +54,32 @@ def cmd_speak(text: str, models_dir: Path | None) -> int:
     return 0
 
 
+def _mic_bars(rms: float, width: int = 10) -> str:
+    bars = min(width, max(0, int(rms * 120)))
+    return "#" * bars + "." * (width - bars)
+
+
+def _format_listening_meter(
+    rms: float,
+    vad_prob: float,
+    vad_threshold: float,
+    heard_speech: bool,
+    countdown_s: float,
+) -> str:
+    meter = _mic_bars(rms)
+    status = (
+        f"SPEECH (end in {countdown_s:.1f}s)" if heard_speech else f"waiting ({countdown_s:.1f}s)"
+    )
+    return f"  [listening] mic [{meter}]  vad={vad_prob:.2f}/{vad_threshold:.2f}  {status}"
+
+
 def cmd_run(
     *,
     device: int | None,
     models_dir: Path | None,
     no_wake: bool,
     threshold: float | None,
+    vad_threshold: float | None = None,
 ) -> int:
     from .audio.capture import MicStream
     from .audio.playback import play_audio
@@ -77,6 +97,8 @@ def cmd_run(
     cfg = load_config()
     if threshold is not None:
         cfg.setdefault("wake", {})["threshold"] = threshold
+    if vad_threshold is not None:
+        cfg.setdefault("vad", {})["speech_threshold"] = vad_threshold
     m_dir = models_dir or default_models_dir()
 
     plat = get_platform()
@@ -90,22 +112,28 @@ def cmd_run(
             print(f"\r\x1b[2K[{ev.state.value}]", flush=True)
         elif ev.type == "transcript":
             if ev.payload.get("empty"):
-                print("  (no speech heard)", flush=True)
+                print("\r\x1b[2K  (no speech heard)", flush=True)
             else:
                 ta = _safe_str(ev.payload.get("ta", ""))
                 en = _safe_str(ev.payload.get("en", ""))
                 lat = ev.payload.get("latency_s", 0.0)
-                print(f"  TA: {ta}\n  EN: {en}  ({lat:.2f}s)", flush=True)
+                print(f"\r\x1b[2K  TA: {ta}\n  EN: {en}  ({lat:.2f}s)", flush=True)
         elif ev.type == "reply":
-            print(f"  Vela: {_safe_str(ev.payload.get('text', ''))}", flush=True)
+            print(f"\r\x1b[2K  Vela: {_safe_str(ev.payload.get('text', ''))}", flush=True)
         elif ev.type == "error":
-            print(f"  ERROR: {_safe_str(ev.payload.get('message', ''))}", file=sys.stderr)
+            print(
+                f"\r\x1b[2K  ERROR: {_safe_str(ev.payload.get('message', ''))}",
+                file=sys.stderr,
+                flush=True,
+            )
 
     ipc = IpcServer(user_config_dir() / "service.json")
     port = ipc.start()
 
+    out_dev = cfg["audio"].get("output_device", "")
+
     def _play(audio, sr):
-        play_audio(audio, sr, blocking=True)
+        play_audio(audio, sr, blocking=True, device=out_dev)
 
     service = VoiceService(
         platform=plat,
@@ -122,9 +150,12 @@ def cmd_run(
     dev_arg = device if device is not None else cfg["audio"].get("input_device", "")
     print(f"Vela {__version__} voice service running on 127.0.0.1:{port} (Ctrl+C to stop).")
     if no_wake:
-        print("Push-to-talk mode: press Enter to talk.")
+        print(f"Push-to-talk mode: press Enter to talk (vad_thr={service.vad_threshold:.2f}).")
     else:
-        print(f"Say 'Hey Jarvis' to wake (threshold={service.wake_threshold}).")
+        print(
+            f"Say 'Hey Jarvis' to wake "
+            f"(wake_thr={service.wake_threshold:.2f}, vad_thr={service.vad_threshold:.2f})."
+        )
 
     try:
         import time
@@ -138,12 +169,23 @@ def cmd_run(
                 if no_wake and service.state == AssistantState.IDLE:
                     input("\nPress Enter to speak (Ctrl+C to quit)...")
                     mic.drain()
-                    service.trigger_wake()
+                    if service.trigger_wake():
+                        mic.drain()
+                        last_meter = 0.0
                 frame = mic.read_frame(timeout=0.25)
                 if frame is None:
                     service.maybe_unload_idle()
                     continue
-                reply = service.feed_frame(frame)
+                prev_state = service.state
+                service.feed_frame(frame)
+                if prev_state == AssistantState.IDLE and service.state == AssistantState.LISTENING:
+                    # Drop wake-chime audio captured while the blocking beep played.
+                    mic.drain()
+                    last_meter = 0.0
+                elif prev_state != AssistantState.IDLE and service.state == AssistantState.IDLE:
+                    # Drop audio captured during STT/TTS so playback cannot self-trigger.
+                    mic.drain()
+
                 if service.state == AssistantState.IDLE and not no_wake:
                     if service.last_wake_score > peak_wake:
                         peak_wake = service.last_wake_score
@@ -151,20 +193,30 @@ def cmd_run(
                     if now - last_meter >= 0.2:
                         last_meter = now
                         rms = float(np.sqrt(np.mean(frame**2)))
-                        bars = min(10, int(rms * 120))
-                        meter = "#" * bars + "." * (10 - bars)
+                        meter = _mic_bars(rms)
                         print(
-                            f"\r  [idle] mic [{meter}]  wake={service.last_wake_score:.2f} "
+                            f"\r\x1b[2K  [idle] mic [{meter}]  wake={service.last_wake_score:.2f} "
                             f"(peak {peak_wake:.2f} / thr {service.wake_threshold:.2f})  "
                             "Say 'Hey Jarvis' ",
                             end="",
                             flush=True,
                         )
+                elif service.state == AssistantState.LISTENING:
+                    peak_wake = 0.0
+                    now = time.monotonic()
+                    if now - last_meter >= 0.1:
+                        last_meter = now
+                        rms = float(np.sqrt(np.mean(frame**2)))
+                        line = _format_listening_meter(
+                            rms,
+                            service.last_vad_prob,
+                            service.vad_threshold,
+                            service.heard_speech,
+                            service.listening_countdown_s,
+                        )
+                        print(f"\r\x1b[2K{line}", end="", flush=True)
                 else:
                     peak_wake = 0.0
-                if reply is not None:
-                    # Drop audio captured while TTS was speaking so it cannot self-trigger.
-                    mic.drain()
     except KeyboardInterrupt:
         print("\nStopping Vela.")
     finally:
@@ -190,6 +242,9 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--models-dir", type=Path, default=None)
     p_run.add_argument("--no-wake", action="store_true", help="press Enter instead of wake word")
     p_run.add_argument("--threshold", type=float, default=None, help="wake-word threshold")
+    p_run.add_argument(
+        "--vad-threshold", type=float, default=None, help="VAD speech probability threshold"
+    )
 
     args = parser.parse_args(argv)
     if args.cmd == "doctor":
@@ -202,6 +257,7 @@ def main(argv: list[str] | None = None) -> int:
             models_dir=args.models_dir,
             no_wake=args.no_wake,
             threshold=args.threshold,
+            vad_threshold=args.vad_threshold,
         )
     parser.print_help()
     return 0

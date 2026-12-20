@@ -71,20 +71,36 @@ class VoiceService:
         speech_cfg = cfg.get("speech", {})
         audio_cfg = cfg.get("audio", {})
 
-        self.wake_threshold = float(wake_cfg.get("threshold", 0.5))
+        self.wake_threshold = float(wake_cfg.get("threshold", 0.35))
         self.pause_media = bool(audio_cfg.get("pause_media_while_listening", True))
         self.unload_after_idle_s = float(speech_cfg.get("unload_after_idle_s", 180))
         self._collector = UtteranceCollector(
             vad,
+            speech_threshold=float(vad_cfg.get("speech_threshold", 0.30)),
             end_of_speech_ms=int(vad_cfg.get("end_of_speech_ms", 700)),
             max_command_s=float(vad_cfg.get("max_command_s", 15)),
         )
 
         self.state = AssistantState.IDLE
         self.last_wake_score = 0.0
+        self.last_vad_prob = 0.0
         self._paused_players: list[str] = []
         self._last_activity = self._clock()
         self._wake_beep = make_beep()
+
+    @property
+    def vad_threshold(self) -> float:
+        return self._collector.speech_threshold
+
+    @property
+    def heard_speech(self) -> bool:
+        return self._collector.heard_speech
+
+    @property
+    def listening_countdown_s(self) -> float:
+        if self._collector.heard_speech:
+            return self._collector.end_of_speech_remaining_s
+        return self._collector.no_speech_remaining_s
 
     def _emit(self, event_type: str, **payload: Any) -> None:
         ev = ServiceEvent(type=event_type, state=self.state, payload=payload)
@@ -113,8 +129,12 @@ class VoiceService:
             self._paused_players = []
         self._stt.preload_async()
         self._collector.reset()
+        self.last_vad_prob = 0.0
         self._set_state(AssistantState.LISTENING)
-        self._play(*self._wake_beep)
+        try:
+            self._play(*self._wake_beep)
+        except Exception as exc:  # noqa: BLE001
+            self._emit("error", message=f"Wake chime playback failed: {exc}")
         return True
 
     def _finish_turn(self) -> None:
@@ -125,6 +145,7 @@ class VoiceService:
         finally:
             self._platform.set_self_priority(Priority.BACKGROUND)
             self._wake.reset()
+            self.last_vad_prob = 0.0
             self._last_activity = self._clock()
             self._set_state(AssistantState.IDLE)
 
@@ -144,8 +165,16 @@ class VoiceService:
                 self._set_state(AssistantState.SPEAKING)
                 self._emit("reply", text=reply)
                 wav, sr = self._tts.synthesize(reply)
-                if wav.size > 0:
-                    self._play(wav, sr)
+                if wav.size == 0:
+                    self._emit("error", message="TTS produced empty audio; nothing to play.")
+                else:
+                    try:
+                        self._play(wav, sr)
+                    except Exception as exc:  # noqa: BLE001
+                        msg = str(exc)
+                        if not msg.lower().startswith("audio playback failed"):
+                            msg = f"Audio playback failed: {msg}"
+                        self._emit("error", message=msg)
         except Exception as exc:  # noqa: BLE001
             self._emit("error", message=str(exc))
         finally:
@@ -167,7 +196,9 @@ class VoiceService:
             return None
 
         if self.state == AssistantState.LISTENING:
-            if self._collector.feed_frame(frame_512):
+            done = self._collector.feed_frame(frame_512)
+            self.last_vad_prob = self._collector.last_prob
+            if done:
                 audio = self._collector.get_audio()
                 return self.process_audio(audio)
         return None

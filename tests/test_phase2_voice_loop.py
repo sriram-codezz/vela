@@ -5,14 +5,18 @@ All unit tests run offline with fakes (no mic, no models, no real OS actions).
 
 from __future__ import annotations
 
+import sys
+import types
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from vela.audio.playback import make_beep
+from vela.__main__ import _format_listening_meter
+from vela.audio.playback import make_beep, play_audio
 from vela.audio.preprocess import StreamingHighPass, resample_mono
 from vela.audio.vad import VAD_FRAME_SAMPLES, UtteranceCollector
+from vela.config import load_config
 from vela.platform.base import Priority
 from vela.platform.fake import FakePlatform
 from vela.service.ipc import IpcClient, IpcServer
@@ -269,6 +273,211 @@ def test_echo_handler_fallbacks():
     assert echo_handler(TranscriptPair(ta="x", en="Hello world")) == "You said: Hello world"
     assert "Tamil" in echo_handler(TranscriptPair(ta="குரோம்", en=""))
     assert "didn't catch" in echo_handler(TranscriptPair(ta="", en=""))
+
+
+def test_utterance_collector_default_threshold_captures_quiet_speech():
+    # Quiet speech peaking around 0.41 (like real HPF-cleaned mic audio) must be captured at 0.30.
+    vad = FakeVad([0.04, 0.35, 0.41, 0.32, 0.04, 0.03, 0.02, 0.01])
+    col = UtteranceCollector(vad, end_of_speech_ms=128, no_speech_timeout_s=5.0)
+    assert col.speech_threshold == pytest.approx(0.30)
+
+    assert not col.feed_frame(_frame(0.01))
+    assert not col.heard_speech
+    assert col.last_prob == pytest.approx(0.04)
+
+    assert not col.feed_frame(_frame(0.1))
+    assert col.heard_speech
+    assert col.last_prob == pytest.approx(0.35)
+    initial_end_s = col.end_of_speech_remaining_s
+    assert initial_end_s > 0.0
+
+    for _ in range(6):
+        if col.feed_frame(_frame(0.05)):
+            break
+    assert col.done
+    assert col.end_of_speech_remaining_s == pytest.approx(0.0)
+    assert col.get_audio() is not None
+
+
+def test_voice_service_vad_config_and_live_vad_prob():
+    cfg = load_config()
+    assert cfg["vad"]["speech_threshold"] == pytest.approx(0.30)
+
+    plat = FakePlatform()
+    wake = FakeWake([0.40])
+    vad = FakeVad([0.04, 0.38, 0.02, 0.02, 0.02, 0.02])
+    stt = FakeStt(TranscriptPair(ta="", en="Open calculator", latency_s=0.2))
+    tts = FakeTts()
+
+    svc = VoiceService(
+        platform=plat,
+        wake=wake,
+        vad=vad,
+        stt=stt,
+        tts=tts,
+        play_audio=lambda w, s: None,
+        config={
+            "wake": {"threshold": 0.35},
+            "vad": {"speech_threshold": 0.30, "end_of_speech_ms": 128},
+        },
+    )
+    assert svc.vad_threshold == pytest.approx(0.30)
+
+    assert svc.feed_frame(_frame()) is None
+    assert svc.state == AssistantState.LISTENING
+    assert svc.last_vad_prob == pytest.approx(0.0)
+
+    # First listening frame: silence -> still waiting, last_vad_prob updated.
+    assert svc.feed_frame(_frame()) is None
+    assert svc.last_vad_prob == pytest.approx(0.04)
+    assert not svc.heard_speech
+    assert svc.listening_countdown_s > 0.0
+
+    # Second listening frame: speech at 0.38 >= 0.30 -> heard_speech True.
+    assert svc.feed_frame(_frame(0.1)) is None
+    assert svc.last_vad_prob == pytest.approx(0.38)
+    assert svc.heard_speech
+    end_before = svc.listening_countdown_s
+
+    # Next silence frame counts down end-of-speech timer.
+    assert svc.feed_frame(_frame()) is None
+    assert svc.listening_countdown_s < end_before
+
+    reply = None
+    for _ in range(3):
+        reply = svc.feed_frame(_frame())
+        if reply is not None:
+            break
+    assert reply == "You said: Open calculator"
+    assert svc.state == AssistantState.IDLE
+    assert svc.last_vad_prob == pytest.approx(0.0)
+
+
+def test_voice_service_surfaces_playback_and_empty_tts_errors():
+    plat = FakePlatform()
+    events: list[ServiceEvent] = []
+    calls = {"n": 0}
+
+    def flaky_play(wav: np.ndarray, sr: int) -> None:  # noqa: ARG001
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("device busy on beep")
+        raise RuntimeError("sink disconnected on tts")
+
+    svc = VoiceService(
+        platform=plat,
+        wake=FakeWake([]),
+        vad=FakeVad([]),
+        stt=FakeStt(TranscriptPair(ta="", en="Hello")),
+        tts=FakeTts(),
+        play_audio=flaky_play,
+        on_event=events.append,
+    )
+
+    # Wake chime failure must emit an error event but still enter LISTENING.
+    assert svc.trigger_wake()
+    assert svc.state == AssistantState.LISTENING
+    err_msgs = [e.payload["message"] for e in events if e.type == "error"]
+    assert any("Wake chime playback failed" in m and "device busy" in m for m in err_msgs)
+
+    # TTS playback failure must emit an error event and cleanly recover to IDLE + resume media.
+    reply = svc.process_audio(np.ones(VAD_FRAME_SAMPLES, dtype=np.float32) * 0.1)
+    assert reply == "You said: Hello"
+    assert svc.state == AssistantState.IDLE
+    assert ("resume_media", (("spotify",),)) in plat.calls
+    assert plat.calls[-1] == ("set_self_priority", (Priority.BACKGROUND,))
+    err_msgs = [e.payload["message"] for e in events if e.type == "error"]
+    assert any("Audio playback failed" in m and "sink disconnected" in m for m in err_msgs)
+
+    # Empty TTS audio must emit an error instead of failing silently.
+    class EmptyTts(FakeTts):
+        def synthesize(self, text: str) -> tuple[np.ndarray, int]:  # noqa: ARG002
+            return np.zeros(0, dtype=np.float32), 22050
+
+    events.clear()
+    svc_empty = VoiceService(
+        platform=FakePlatform(),
+        wake=FakeWake([]),
+        vad=FakeVad([]),
+        stt=FakeStt(TranscriptPair(ta="", en="Hi")),
+        tts=EmptyTts(),
+        play_audio=lambda w, s: None,
+        on_event=events.append,
+    )
+    svc_empty.process_audio(np.ones(VAD_FRAME_SAMPLES, dtype=np.float32) * 0.1)
+    err_msgs = [e.payload["message"] for e in events if e.type == "error"]
+    assert any("empty audio" in m.lower() for m in err_msgs)
+
+
+def test_play_audio_adapts_sample_rate_and_surfaces_errors(monkeypatch):
+    played: list[tuple[np.ndarray, int, object, bool]] = []
+    fake_sd = types.ModuleType("sounddevice")
+    fake_sd.query_devices = lambda dev=None, kind=None: {  # noqa: ARG005
+        "name": "Strict ALSA",
+        "max_output_channels": 2,
+        "default_samplerate": 48000.0,
+    }
+
+    def check_out(*, device=None, channels=1, samplerate=48000, dtype="float32"):  # noqa: ARG001
+        if samplerate != 48000 or channels != 2:
+            raise ValueError("Invalid sample rate or channel count")
+
+    def fake_play(arr, *, samplerate, device=None, blocking=True):
+        played.append((arr, samplerate, device, blocking))
+
+    fake_sd.check_output_settings = check_out
+    fake_sd.play = fake_play
+    monkeypatch.setitem(sys.modules, "sounddevice", fake_sd)
+
+    # Mono 22050 Hz audio gets resampled to 48000 Hz stereo for strict output devices.
+    wav, sr = make_beep(880.0, 0.1, 22050)
+    play_audio(wav, sr, blocking=True, device=1)
+    assert len(played) == 1
+    out_arr, out_sr, out_dev, out_blocking = played[0]
+    assert out_sr == 48000
+    assert out_dev == 1
+    assert out_blocking is True
+    assert out_arr.ndim == 2 and out_arr.shape[1] == 2
+    assert abs(out_arr.shape[0] - 4800) <= 2
+
+    # Invalid sample rate raises ValueError.
+    with pytest.raises(ValueError, match="sample_rate"):
+        play_audio(wav, 0)
+
+    # Device with no output channels surfaces RuntimeError.
+    fake_sd.query_devices = lambda dev=None, kind=None: {  # noqa: ARG005
+        "name": "Mic Only",
+        "max_output_channels": 0,
+        "default_samplerate": 48000.0,
+    }
+    with pytest.raises(RuntimeError, match="no output channels"):
+        play_audio(wav, sr)
+
+    # Underlying sd.play errors are wrapped with context.
+    fake_sd.query_devices = lambda dev=None, kind=None: {  # noqa: ARG005
+        "name": "Default",
+        "max_output_channels": 2,
+        "default_samplerate": 48000.0,
+    }
+
+    def broken_play(*args, **kwargs):  # noqa: ARG001
+        raise OSError("PortAudio host error")
+
+    fake_sd.play = broken_play
+    with pytest.raises(RuntimeError, match="Audio playback failed.*PortAudio host error"):
+        play_audio(wav, sr)
+
+
+def test_format_listening_meter():
+    waiting = _format_listening_meter(0.02, 0.04, 0.30, False, 4.2)
+    assert "[listening]" in waiting
+    assert "vad=0.04/0.30" in waiting
+    assert "waiting (4.2s)" in waiting
+
+    speaking = _format_listening_meter(0.06, 0.41, 0.30, True, 0.6)
+    assert "[listening]" in speaking
+    assert "vad=0.41/0.30" in speaking
+    assert "SPEECH (end in 0.6s)" in speaking
 
 
 @pytest.mark.live
