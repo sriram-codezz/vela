@@ -1,4 +1,4 @@
-"""`python -m vela` entry point (`doctor`, `speak`, `run`)."""
+"""`python -m vela` entry point (`doctor`, `speak`, `enroll`, `run`)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,19 @@ import sys
 from pathlib import Path
 
 from . import __version__
+
+_ENROLL_PROMPTS: tuple[str, ...] = (
+    "Yes, I confirm this action with my own voice.",
+    "Open Firefox and turn the volume up.",
+    "Please move the old report to Trash.",
+    "Set a timer for five minutes.",
+    "Yes, go ahead and restart the computer.",
+    "Pause the music and lower the brightness.",
+    "Open the downloads folder and find my resume.",
+    "Yes, confirm and shut down the system.",
+    "Chrome open pannu, volume konjam kuraichudu.",
+    "Yes, that is my voice, please continue.",
+)
 
 
 def _safe_str(text: object) -> str:
@@ -65,12 +78,125 @@ def _format_listening_meter(
     vad_threshold: float,
     heard_speech: bool,
     countdown_s: float,
+    label: str = "listening",
 ) -> str:
     meter = _mic_bars(rms)
     status = (
         f"SPEECH (end in {countdown_s:.1f}s)" if heard_speech else f"waiting ({countdown_s:.1f}s)"
     )
-    return f"  [listening] mic [{meter}]  vad={vad_prob:.2f}/{vad_threshold:.2f}  {status}"
+    return f"  [{label}] mic [{meter}]  vad={vad_prob:.2f}/{vad_threshold:.2f}  {status}"
+
+
+def cmd_enroll(
+    *,
+    device: int | None = None,
+    samples: int = 5,
+    models_dir: Path | None = None,
+    vad_threshold: float | None = None,
+) -> int:
+    """Interactively enroll the owner's voiceprint without saving raw audio to disk."""
+    import time
+
+    import numpy as np
+
+    from .audio.capture import MicStream
+    from .audio.vad import SileroVad, UtteranceCollector
+    from .config import load_config, user_config_dir
+    from .speech.models import default_models_dir
+    from .speech.speaker import WeSpeakerVerifier, save_voiceprint
+
+    if samples < 1:
+        print("Error: --samples must be at least 1.", file=sys.stderr)
+        return 2
+
+    cfg = load_config()
+    if vad_threshold is not None:
+        cfg.setdefault("vad", {})["speech_threshold"] = vad_threshold
+
+    m_dir = models_dir or default_models_dir()
+    vad_cfg = cfg.get("vad", {})
+    speech_thr = float(vad_cfg.get("speech_threshold", 0.30))
+    end_ms = int(vad_cfg.get("end_of_speech_ms", 700))
+    max_s = float(vad_cfg.get("max_command_s", 15))
+    dev_arg = device if device is not None else cfg["audio"].get("input_device", "")
+
+    vad = SileroVad(m_dir / "vad/silero_vad.onnx")
+    collector = UtteranceCollector(
+        vad,
+        speech_threshold=speech_thr,
+        end_of_speech_ms=end_ms,
+        max_command_s=max_s,
+        no_speech_timeout_s=8.0,
+    )
+    verifier = WeSpeakerVerifier(m_dir)
+    captured: list[np.ndarray] = []
+
+    try:
+        verifier.load()
+        print(
+            f"Vela {__version__} owner voiceprint enrollment ({samples} samples).\n"
+            "Only the compact voiceprint vector is saved — raw audio is never written to disk."
+        )
+        with MicStream(device=dev_arg) as mic:
+            idx = 0
+            while idx < samples:
+                phrase = _ENROLL_PROMPTS[idx % len(_ENROLL_PROMPTS)]
+                print(f'\n[{idx + 1}/{samples}] Press Enter, then read aloud:\n  "{phrase}"')
+                input("Press Enter when ready (Ctrl+C to cancel)...")
+                mic.drain()
+                collector.reset()
+                last_meter = 0.0
+                while True:
+                    frame = mic.read_frame(timeout=0.25)
+                    if frame is None:
+                        continue
+                    done = collector.feed_frame(frame)
+                    now = time.monotonic()
+                    if now - last_meter >= 0.1:
+                        last_meter = now
+                        rms = float(np.sqrt(np.mean(frame**2)))
+                        countdown = (
+                            collector.end_of_speech_remaining_s
+                            if collector.heard_speech
+                            else collector.no_speech_remaining_s
+                        )
+                        line = _format_listening_meter(
+                            rms,
+                            collector.last_prob,
+                            collector.speech_threshold,
+                            collector.heard_speech,
+                            countdown,
+                            label="enrolling",
+                        )
+                        print(f"\r\x1b[2K{line}", end="", flush=True)
+                    if done:
+                        break
+                print("\r\x1b[2K", end="", flush=True)
+                audio = collector.get_audio()
+                if audio is None or audio.size == 0:
+                    print("  No speech detected. Let's try that sample again.")
+                    continue
+                try:
+                    verifier.extract_embedding(audio, sample_rate=16000)
+                except ValueError as exc:
+                    print(f"  Sample rejected ({exc}). Please speak a bit louder and try again.")
+                    continue
+                captured.append(audio)
+                idx += 1
+                print(f"  Sample {idx}/{samples} accepted.")
+
+        emb = verifier.enroll(captured, sample_rate=16000)
+        captured.clear()
+        vp_path = user_config_dir() / "owner_voiceprint.json"
+        save_voiceprint(vp_path, emb)
+        print(f"\nOwner voiceprint enrolled ({samples} samples) and saved to {vp_path}.")
+        return 0
+    except KeyboardInterrupt:
+        print("\nEnrollment cancelled.")
+        return 1
+    finally:
+        captured.clear()
+        verifier.unload()
 
 
 def cmd_run(
@@ -80,17 +206,22 @@ def cmd_run(
     no_wake: bool,
     threshold: float | None,
     vad_threshold: float | None = None,
+    echo: bool = False,
 ) -> int:
     from .audio.capture import MicStream
     from .audio.playback import play_audio
     from .audio.vad import SileroVad
     from .audio.wake import OnnxWakeWordDetector
+    from .brain.router import CommandRouter
     from .config import load_config, user_config_dir
     from .platform import get_platform
+    from .safety import SafetyGate
     from .service.ipc import IpcServer
     from .service.loop import VoiceService
     from .service.state import AssistantState, ServiceEvent
+    from .skills.timers import TimerManager
     from .speech.models import default_models_dir
+    from .speech.speaker import WeSpeakerVerifier, load_voiceprint
     from .speech.stt import DualRecognizer
     from .speech.tts import EnglishTts
 
@@ -106,6 +237,31 @@ def cmd_run(
     vad = SileroVad(m_dir / "vad/silero_vad.onnx")
     stt = DualRecognizer(m_dir)
     tts = EnglishTts(m_dir, voice=str(cfg["speech"]["tts_voice"]))
+
+    router: CommandRouter | None = None
+    safety: SafetyGate | None = None
+    speaker: WeSpeakerVerifier | None = None
+    owner_voiceprint = None
+
+    if not echo:
+        langs = tuple(cfg["speech"]["languages"])
+        timer_mgr = TimerManager(
+            on_fire=lambda entry: plat.notify("Vela Timer", f"Time is up: {entry.label}")
+        )
+        router = CommandRouter(
+            plat,
+            timer_manager=timer_mgr,
+            languages=langs,
+            extra_app_aliases=cfg.get("aliases"),
+        )
+        safety = SafetyGate(
+            plat,
+            shell_enabled=bool(cfg.get("llm", {}).get("shell_commands", False)),
+            languages=langs,
+        )
+        speaker = WeSpeakerVerifier(m_dir)
+        vp_path = user_config_dir() / "owner_voiceprint.json"
+        owner_voiceprint = load_voiceprint(vp_path)
 
     def on_event(ev: ServiceEvent) -> None:
         if ev.type == "state":
@@ -142,13 +298,29 @@ def cmd_run(
         stt=stt,
         tts=tts,
         play_audio=_play,
+        router=router,
+        safety=safety,
+        speaker=speaker,
+        owner_voiceprint=owner_voiceprint,
         ipc=ipc,
         config=cfg,
         on_event=on_event,
     )
 
     dev_arg = device if device is not None else cfg["audio"].get("input_device", "")
-    print(f"Vela {__version__} voice service running on 127.0.0.1:{port} (Ctrl+C to stop).")
+    mode_label = "echo" if echo else "commands"
+    print(
+        f"Vela {__version__} voice service ({mode_label}) running on 127.0.0.1:{port} "
+        "(Ctrl+C to stop)."
+    )
+    if not echo:
+        if owner_voiceprint is None:
+            print(
+                "Owner voiceprint: not enrolled "
+                "(risky commands disabled; run 'python -m vela enroll')."
+            )
+        else:
+            print("Owner voiceprint: loaded.")
     if no_wake:
         print(f"Push-to-talk mode: press Enter to talk (vad_thr={service.vad_threshold:.2f}).")
     else:
@@ -182,6 +354,13 @@ def cmd_run(
                     # Drop wake-chime audio captured while the blocking beep played.
                     mic.drain()
                     last_meter = 0.0
+                elif (
+                    prev_state != AssistantState.CONFIRMING
+                    and service.state == AssistantState.CONFIRMING
+                ):
+                    # Drop confirmation-prompt TTS audio so Vela cannot hear itself.
+                    mic.drain()
+                    last_meter = 0.0
                 elif prev_state != AssistantState.IDLE and service.state == AssistantState.IDLE:
                     # Drop audio captured during STT/TTS so playback cannot self-trigger.
                     mic.drain()
@@ -201,7 +380,7 @@ def cmd_run(
                             end="",
                             flush=True,
                         )
-                elif service.state == AssistantState.LISTENING:
+                elif service.state in (AssistantState.LISTENING, AssistantState.CONFIRMING):
                     peak_wake = 0.0
                     now = time.monotonic()
                     if now - last_meter >= 0.1:
@@ -213,6 +392,7 @@ def cmd_run(
                             service.vad_threshold,
                             service.heard_speech,
                             service.listening_countdown_s,
+                            label=service.state.value,
                         )
                         print(f"\r\x1b[2K{line}", end="", flush=True)
                 else:
@@ -222,6 +402,8 @@ def cmd_run(
     finally:
         stt.unload()
         tts.unload()
+        if speaker is not None:
+            speaker.unload()
         ipc.stop()
     return 0
 
@@ -237,7 +419,17 @@ def main(argv: list[str] | None = None) -> int:
     p_speak.add_argument("text", help="English text to speak")
     p_speak.add_argument("--models-dir", type=Path, default=None)
 
-    p_run = sub.add_parser("run", help="start the Phase 2 live voice loop")
+    p_enroll = sub.add_parser("enroll", help="enroll the owner's voiceprint for risky commands")
+    p_enroll.add_argument("--device", type=int, default=None, help="input mic device index")
+    p_enroll.add_argument(
+        "--samples", type=int, default=5, help="number of voice samples to record (default: 5)"
+    )
+    p_enroll.add_argument("--models-dir", type=Path, default=None)
+    p_enroll.add_argument(
+        "--vad-threshold", type=float, default=None, help="VAD speech probability threshold"
+    )
+
+    p_run = sub.add_parser("run", help="start the live voice loop")
     p_run.add_argument("--device", type=int, default=None, help="input mic device index")
     p_run.add_argument("--models-dir", type=Path, default=None)
     p_run.add_argument("--no-wake", action="store_true", help="press Enter instead of wake word")
@@ -245,12 +437,24 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument(
         "--vad-threshold", type=float, default=None, help="VAD speech probability threshold"
     )
+    p_run.add_argument(
+        "--echo",
+        action="store_true",
+        help="run in Phase 2 echo mode instead of executing Phase 3 commands",
+    )
 
     args = parser.parse_args(argv)
     if args.cmd == "doctor":
         return doctor()
     if args.cmd == "speak":
         return cmd_speak(args.text, args.models_dir)
+    if args.cmd == "enroll":
+        return cmd_enroll(
+            device=args.device,
+            samples=args.samples,
+            models_dir=args.models_dir,
+            vad_threshold=args.vad_threshold,
+        )
     if args.cmd == "run":
         return cmd_run(
             device=args.device,
@@ -258,6 +462,7 @@ def main(argv: list[str] | None = None) -> int:
             no_wake=args.no_wake,
             threshold=args.threshold,
             vad_threshold=args.vad_threshold,
+            echo=args.echo,
         )
     parser.print_help()
     return 0

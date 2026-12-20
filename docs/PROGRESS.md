@@ -15,3 +15,4 @@ One line per merged PR: `date | machine | PR | what changed`.
 - 2026-12-20 | linux | #19 | Lock Phase 1 speech stack: English + Tanglish scope (no pure Tamil), Whisper-base.en + IndicConformer, 120 Hz HPF audio preprocessor.
 - 2026-12-20 | linux | #20 | Phase 2 voice loop: pure-ONNX wake word & Silero VAD, parallel dual-STT, Piper English TTS, 5-state VoiceService, local IPC, `vela run` & `vela speak`.
 - 2026-12-20 | linux | #24 | Fix live mic streaming HPF (VAD silence), non-16 kHz device resampling (`--device 1/2`), and live mic/wake meter in `vela run`.
+- 2026-12-20 | linux | Phase 3 | Live voice-loop VAD/playback fixes (0.30 threshold, live listening meter), WeSpeaker ONNX owner voiceprint + `vela enroll`, SafetyGate, English/Tanglish skills + dual-STT command router wired end-to-end into `VoiceService` and `vela run` (`--echo` fallback).

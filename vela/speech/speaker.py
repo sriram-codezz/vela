@@ -107,7 +107,7 @@ def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
 
 def default_voiceprint_path() -> Path:
     """Default location for the compact owner voiceprint vector."""
-    return user_config_dir() / "voiceprint.json"
+    return user_config_dir() / "owner_voiceprint.json"
 
 
 def save_voiceprint(path: str | Path, embedding: np.ndarray) -> Path:

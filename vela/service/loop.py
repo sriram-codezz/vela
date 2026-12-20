@@ -1,8 +1,9 @@
-"""Phase 2 voice service loop (5-state machine: idle/listening/thinking/confirming/speaking).
+"""Voice service loop (5-state machine: idle/listening/thinking/confirming/speaking).
 
-Coordinates wake detection, VAD utterance capture, parallel dual-STT, Piper
-English TTS, media pause/resume, CPU priority scaling, idle model unloading,
-and local IPC broadcasts — with zero audio or transcripts written to disk.
+Coordinates wake detection, VAD utterance capture, parallel dual-STT, Phase 3
+command routing + SafetyGate + owner voiceprint verification, Piper English TTS,
+media pause/resume, CPU priority scaling, idle model unloading, and local IPC
+broadcasts — with zero audio or transcripts written to disk.
 """
 
 from __future__ import annotations
@@ -16,7 +17,10 @@ import numpy as np
 from vela.audio.playback import make_beep
 from vela.audio.vad import UtteranceCollector, VadModel
 from vela.audio.wake import WakeDetector
+from vela.brain.router import CommandRouter
 from vela.platform.base import Platform, Priority
+from vela.safety import SafetyGate
+from vela.speech.speaker import DEFAULT_VERIFY_THRESHOLD, SpeakerVerifier
 from vela.speech.stt import SpeechRecognizer, TranscriptPair
 from vela.speech.tts import SpeechSynthesizer
 
@@ -25,6 +29,10 @@ from .state import AssistantState, ServiceEvent
 
 AudioPlayer = Callable[[np.ndarray, int], None]
 UtteranceHandler = Callable[[TranscriptPair], str]
+
+_NO_VOICEPRINT_REPLY = (
+    "No owner voiceprint is enrolled. Run vela enroll before running risky commands."
+)
 
 
 def echo_handler(pair: TranscriptPair) -> str:
@@ -49,6 +57,10 @@ class VoiceService:
         tts: SpeechSynthesizer,
         play_audio: AudioPlayer,
         handler: UtteranceHandler = echo_handler,
+        router: CommandRouter | None = None,
+        safety: SafetyGate | None = None,
+        speaker: SpeakerVerifier | None = None,
+        owner_voiceprint: np.ndarray | None = None,
         ipc: IpcServer | None = None,
         config: dict[str, Any] | None = None,
         on_event: Callable[[ServiceEvent], None] | None = None,
@@ -70,6 +82,27 @@ class VoiceService:
         vad_cfg = cfg.get("vad", {})
         speech_cfg = cfg.get("speech", {})
         audio_cfg = cfg.get("audio", {})
+        owner_cfg = cfg.get("owner", {})
+        llm_cfg = cfg.get("llm", {})
+
+        self._router = router
+        if safety is not None:
+            self._safety: SafetyGate | None = safety
+        elif router is not None:
+            langs = tuple(speech_cfg.get("languages", ("ta", "en")))
+            self._safety = SafetyGate(
+                platform,
+                shell_enabled=bool(llm_cfg.get("shell_commands", False)),
+                languages=langs,
+                clock=clock,
+            )
+        else:
+            self._safety = None
+        self._speaker = speaker
+        self._owner_voiceprint = owner_voiceprint
+        self.speaker_threshold = float(
+            owner_cfg.get("voiceprint_threshold", DEFAULT_VERIFY_THRESHOLD)
+        )
 
         self.wake_threshold = float(wake_cfg.get("threshold", 0.35))
         self.pause_media = bool(audio_cfg.get("pause_media_while_listening", True))
@@ -79,6 +112,7 @@ class VoiceService:
             speech_threshold=float(vad_cfg.get("speech_threshold", 0.30)),
             end_of_speech_ms=int(vad_cfg.get("end_of_speech_ms", 700)),
             max_command_s=float(vad_cfg.get("max_command_s", 15)),
+            no_speech_timeout_s=float(vad_cfg.get("no_speech_timeout_s", 5.0)),
         )
 
         self.state = AssistantState.IDLE
@@ -113,6 +147,24 @@ class VoiceService:
         self.state = new_state
         self._emit("state", **payload)
 
+    def _speak(self, text: str | None, *, set_speaking_state: bool = True) -> None:
+        if not text:
+            return
+        if set_speaking_state:
+            self._set_state(AssistantState.SPEAKING)
+        self._emit("reply", text=text)
+        wav, sr = self._tts.synthesize(text)
+        if wav.size == 0:
+            self._emit("error", message="TTS produced empty audio; nothing to play.")
+            return
+        try:
+            self._play(wav, sr)
+        except Exception as exc:  # noqa: BLE001
+            msg = str(exc)
+            if not msg.lower().startswith("audio playback failed"):
+                msg = f"Audio playback failed: {msg}"
+            self._emit("error", message=msg)
+
     def trigger_wake(self) -> bool:
         """Transition IDLE -> LISTENING unless screen is locked."""
         if self.state != AssistantState.IDLE:
@@ -139,6 +191,8 @@ class VoiceService:
 
     def _finish_turn(self) -> None:
         try:
+            if self._safety is not None:
+                self._safety.cancel_pending()
             if self._paused_players:
                 self._platform.resume_media(self._paused_players)
                 self._paused_players = []
@@ -149,9 +203,68 @@ class VoiceService:
             self._last_activity = self._clock()
             self._set_state(AssistantState.IDLE)
 
-    def process_audio(self, audio: np.ndarray | None) -> str | None:
-        """Run THINKING -> SPEAKING -> IDLE for a captured utterance."""
+    def _process_confirmation(self, audio: np.ndarray | None) -> str | None:
+        """Verify owner voiceprint and resolve a pending risky/shell action."""
         reply: str | None = None
+        try:
+            assert self._safety is not None
+            if self._owner_voiceprint is None or self._speaker is None:
+                self._safety.cancel_pending()
+                reply = _NO_VOICEPRINT_REPLY
+                self._speak(reply)
+                return reply
+
+            if audio is None or audio.size == 0:
+                self._emit("transcript", ta="", en="", empty=True)
+                outcome = self._safety.confirm("", "", is_owner_voice=False)
+                self._emit(
+                    "confirmation",
+                    approved=outcome.approved,
+                    executed=outcome.executed,
+                    reason=outcome.reason,
+                    is_owner_voice=False,
+                    speaker_score=0.0,
+                )
+                reply = outcome.reply
+                self._speak(reply)
+                return reply
+
+            self._set_state(AssistantState.THINKING)
+            pair = self._stt.transcribe(audio, 16000)
+            self._emit("transcript", ta=pair.ta, en=pair.en, latency_s=round(pair.latency_s, 3))
+
+            is_owner, score = self._speaker.verify(
+                audio,
+                self._owner_voiceprint,
+                threshold=self.speaker_threshold,
+                sample_rate=16000,
+            )
+            outcome = self._safety.confirm(pair.en, pair.ta, is_owner_voice=is_owner)
+            self._emit(
+                "confirmation",
+                approved=outcome.approved,
+                executed=outcome.executed,
+                reason=outcome.reason,
+                is_owner_voice=is_owner,
+                speaker_score=round(score, 4),
+            )
+            reply = outcome.reply
+            self._speak(reply)
+        except Exception as exc:  # noqa: BLE001
+            if self._safety is not None:
+                self._safety.cancel_pending()
+            self._emit("error", message=str(exc))
+        finally:
+            self._finish_turn()
+        return reply
+
+    def process_audio(self, audio: np.ndarray | None) -> str | None:
+        """Run THINKING -> (CONFIRMING | SPEAKING -> IDLE) for a captured utterance."""
+        if self.state == AssistantState.CONFIRMING and self._safety is not None:
+            return self._process_confirmation(audio)
+
+        reply: str | None = None
+        entering_confirming = False
         try:
             if audio is None or audio.size == 0:
                 self._emit("transcript", ta="", en="", empty=True)
@@ -160,25 +273,48 @@ class VoiceService:
             self._set_state(AssistantState.THINKING)
             pair = self._stt.transcribe(audio, 16000)
             self._emit("transcript", ta=pair.ta, en=pair.en, latency_s=round(pair.latency_s, 3))
-            reply = self._handler(pair)
-            if reply:
-                self._set_state(AssistantState.SPEAKING)
-                self._emit("reply", text=reply)
-                wav, sr = self._tts.synthesize(reply)
-                if wav.size == 0:
-                    self._emit("error", message="TTS produced empty audio; nothing to play.")
+
+            if self._router is not None and self._safety is not None:
+                route = self._router.route(pair)
+                self._emit(
+                    "route",
+                    intent=route.intent,
+                    risk=route.risk.value,
+                    matched=route.matched,
+                )
+                outcome = self._safety.evaluate(route)
+                if outcome.needs_confirmation:
+                    if self._owner_voiceprint is None or self._speaker is None:
+                        self._safety.cancel_pending()
+                        reply = _NO_VOICEPRINT_REPLY
+                        self._speak(reply)
+                    else:
+                        reply = outcome.reply
+                        entering_confirming = True
+                        self._set_state(
+                            AssistantState.CONFIRMING,
+                            intent=route.intent,
+                            description=route.description,
+                            prompt=reply,
+                        )
+                        self._speak(reply, set_speaking_state=False)
+                        self._collector.reset()
+                        self.last_vad_prob = 0.0
+                        self._last_activity = self._clock()
                 else:
-                    try:
-                        self._play(wav, sr)
-                    except Exception as exc:  # noqa: BLE001
-                        msg = str(exc)
-                        if not msg.lower().startswith("audio playback failed"):
-                            msg = f"Audio playback failed: {msg}"
-                        self._emit("error", message=msg)
+                    reply = outcome.reply
+                    self._speak(reply)
+            else:
+                reply = self._handler(pair)
+                self._speak(reply)
         except Exception as exc:  # noqa: BLE001
+            if self._safety is not None:
+                self._safety.cancel_pending()
+            entering_confirming = False
             self._emit("error", message=str(exc))
         finally:
-            self._finish_turn()
+            if not entering_confirming:
+                self._finish_turn()
         return reply
 
     def feed_frame(self, frame_512: np.ndarray) -> str | None:
@@ -187,6 +323,8 @@ class VoiceService:
         Returns the spoken reply string whenever a full turn finishes, else None.
         """
         if self.state == AssistantState.IDLE:
+            if self._router is not None:
+                self._router.timer_manager.poll()
             score = self._wake.feed(frame_512)
             self.last_wake_score = score
             if score >= self.wake_threshold:
@@ -195,7 +333,7 @@ class VoiceService:
             self.maybe_unload_idle()
             return None
 
-        if self.state == AssistantState.LISTENING:
+        if self.state in (AssistantState.LISTENING, AssistantState.CONFIRMING):
             done = self._collector.feed_frame(frame_512)
             self.last_vad_prob = self._collector.last_prob
             if done:
@@ -204,7 +342,7 @@ class VoiceService:
         return None
 
     def maybe_unload_idle(self) -> bool:
-        """Free STT/TTS RAM back to <= 150 MB after unload_after_idle_s in IDLE."""
+        """Free STT/TTS/speaker RAM back to <= 150 MB after unload_after_idle_s in IDLE."""
         if self.state != AssistantState.IDLE:
             return False
         if (self._clock() - self._last_activity) < self.unload_after_idle_s:
@@ -215,5 +353,8 @@ class VoiceService:
             unloaded = True
         if self._tts.is_loaded:
             self._tts.unload()
+            unloaded = True
+        if self._speaker is not None and self._speaker.is_loaded:
+            self._speaker.unload()
             unloaded = True
         return unloaded
