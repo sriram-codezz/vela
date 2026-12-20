@@ -1,4 +1,4 @@
-"""`python -m vela` entry point (`doctor`, `speak`, `enroll`, `run`, `ui`)."""
+"""`python -m vela` entry point (`doctor`, `speak`, `enroll`, `run`, `ui`, `start`, `autostart`)."""
 
 from __future__ import annotations
 
@@ -459,6 +459,31 @@ def cmd_ui(
     return run_ui(demo=demo, open_wizard=wizard, open_settings=settings)
 
 
+def cmd_start(*, wizard: bool = False, settings: bool = False) -> int:
+    from .service.launcher import start_app
+
+    return start_app(open_wizard=wizard, open_settings=settings)
+
+
+def cmd_autostart(action: str) -> int:
+    from .service.autostart import autostart_status, disable_autostart, enable_autostart
+
+    if action == "enable":
+        st = enable_autostart()
+    elif action == "disable":
+        st = disable_autostart()
+    elif action == "status":
+        st = autostart_status()
+    else:
+        print(f"Unknown autostart action: {action}", file=sys.stderr)
+        return 2
+    state_word = "enabled" if st.enabled else "disabled"
+    print(f"Vela autostart ({st.platform}): {state_word}")
+    if st.details:
+        print(f"  {st.details}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="vela")
     parser.add_argument("--version", action="version", version=f"vela {__version__}")
@@ -518,6 +543,31 @@ def main(argv: list[str] | None = None) -> int:
         help="open the Settings dialog on launch",
     )
 
+    p_start = sub.add_parser(
+        "start",
+        help="start the background voice service and launch the tray & orb desktop app",
+    )
+    p_start.add_argument(
+        "--wizard",
+        action="store_true",
+        help="open the First-Run Setup Wizard on launch",
+    )
+    p_start.add_argument(
+        "--settings",
+        action="store_true",
+        help="open the Settings dialog on launch",
+    )
+
+    p_autostart = sub.add_parser(
+        "autostart",
+        help="enable, disable, or inspect user-level automatic startup at login",
+    )
+    p_autostart.add_argument(
+        "action",
+        choices=("enable", "disable", "status"),
+        help="autostart action to perform",
+    )
+
     args = parser.parse_args(argv)
     if args.cmd == "doctor":
         return doctor()
@@ -542,6 +592,10 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.cmd == "ui":
         return cmd_ui(demo=args.demo, wizard=args.wizard, settings=args.settings)
+    if args.cmd == "start":
+        return cmd_start(wizard=args.wizard, settings=args.settings)
+    if args.cmd == "autostart":
+        return cmd_autostart(args.action)
     parser.print_help()
     return 0
 

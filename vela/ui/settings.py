@@ -20,10 +20,17 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from vela.config import load_config, user_config_dir
+from vela.service.autostart import (
+    AutostartStatus,
+    autostart_status,
+    disable_autostart,
+    enable_autostart,
+)
 from vela.speech.models import MODELS, default_models_dir, is_model_installed
 from vela.speech.speaker import default_voiceprint_path, load_voiceprint
 
@@ -316,6 +323,21 @@ def is_voiceprint_enrolled(path: Path | None = None) -> bool:
     return load_voiceprint(path or default_voiceprint_path()) is not None
 
 
+def apply_autostart_toggle(
+    initial_enabled: bool,
+    desired_enabled: bool,
+    *,
+    enable_fn: Callable[[], AutostartStatus] = enable_autostart,
+    disable_fn: Callable[[], AutostartStatus] = disable_autostart,
+) -> AutostartStatus | None:
+    """Apply `enable_autostart` or `disable_autostart` only when the toggle changed."""
+    if bool(desired_enabled) == bool(initial_enabled):
+        return None
+    if desired_enabled:
+        return enable_fn()
+    return disable_fn()
+
+
 def launch_enroll_process() -> tuple[bool, str]:
     """Open an interactive terminal running `python -m vela enroll` without blocking Qt."""
     cmd = [sys.executable, "-m", "vela", "enroll"]
@@ -362,12 +384,19 @@ if HAS_PYSIDE6:
             config_path: Path | None = None,
             models_dir: Path | None = None,
             voiceprint_path: Path | None = None,
+            autostart_status_fn: Callable[[], AutostartStatus] | None = None,
+            enable_autostart_fn: Callable[[], AutostartStatus] | None = None,
+            disable_autostart_fn: Callable[[], AutostartStatus] | None = None,
             parent: QWidget | None = None,
         ) -> None:
             super().__init__(parent)
             self._config_path = config_path or (user_config_dir() / "config.toml")
             self._models_dir = models_dir or default_models_dir()
             self._voiceprint_path = voiceprint_path or default_voiceprint_path()
+            self._autostart_status_fn = autostart_status_fn or autostart_status
+            self._enable_autostart_fn = enable_autostart_fn or enable_autostart
+            self._disable_autostart_fn = disable_autostart_fn or disable_autostart
+            self._initial_autostart = False
 
             self.setWindowTitle("Vela Settings")
             self.setMinimumWidth(480)
@@ -469,6 +498,18 @@ if HAS_PYSIDE6:
                 models_form.addRow(f"{row['id']}:", status_lbl)
             root.addWidget(models_box)
 
+            # --- Startup ---
+            startup_box = QGroupBox("Startup", self)
+            startup_layout = QVBoxLayout(startup_box)
+            try:
+                self._initial_autostart = bool(self._autostart_status_fn().enabled)
+            except Exception:  # noqa: BLE001
+                self._initial_autostart = False
+            self._autostart_check = QCheckBox("Start Vela automatically at login", startup_box)
+            self._autostart_check.setChecked(self._initial_autostart)
+            startup_layout.addWidget(self._autostart_check)
+            root.addWidget(startup_box)
+
             # --- Note + Buttons ---
             note = QLabel(
                 "Changes are saved to config.toml. API keys are never stored in config files.",
@@ -523,6 +564,17 @@ if HAS_PYSIDE6:
         def _on_save(self) -> None:
             overrides = self.collect_overrides()
             save_user_config_overrides(self._config_path, overrides)
+            desired_autostart = self._autostart_check.isChecked()
+            try:
+                apply_autostart_toggle(
+                    self._initial_autostart,
+                    desired_autostart,
+                    enable_fn=self._enable_autostart_fn,
+                    disable_fn=self._disable_autostart_fn,
+                )
+                self._initial_autostart = desired_autostart
+            except OSError as exc:
+                QMessageBox.warning(self, "Startup Settings", f"Could not update autostart: {exc}")
             self.settings_saved.emit(overrides)
             self.accept()
 

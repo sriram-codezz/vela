@@ -1,0 +1,151 @@
+"""Single-command desktop app launcher (`python -m vela start`).
+
+Ensures the background voice service (`python -m vela run`) is running via a
+quick authenticated IPC status probe, spawns it detached if absent (using
+`pythonw.exe` + `CREATE_NO_WINDOW | DETACHED_PROCESS` on Windows, and
+`start_new_session=True` on POSIX), and then launches the PySide6 tray & orb UI.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any
+
+from vela.config import user_config_dir
+
+from .autostart import resolve_pythonw
+from .ipc import IpcClient
+
+Spawner = Callable[[Sequence[str]], Any]
+
+
+def default_connection_file() -> Path:
+    """Return the default per-user IPC connection file `<config_dir>/service.json`."""
+    return user_config_dir() / "service.json"
+
+
+def is_service_running(conn_file: Path | None = None, *, timeout: float = 0.5) -> bool:
+    """Return True if a live Vela voice service responds cleanly to `{"cmd": "status"}`."""
+    target = Path(conn_file) if conn_file is not None else default_connection_file()
+    if not target.is_file():
+        return False
+
+    client: IpcClient | None = None
+    try:
+        client = IpcClient.from_connection_file(target, timeout=timeout)
+        first = client.read_message()
+        if first.get("type") == "error":
+            return False
+        client.send_command({"cmd": "status"})
+        for _ in range(8):
+            resp = client.read_message()
+            msg_type = resp.get("type")
+            if msg_type == "error":
+                return False
+            if msg_type in ("status", "ack"):
+                return bool(resp.get("ok", True))
+        return False
+    except (OSError, ValueError, KeyError, json.JSONDecodeError, ConnectionError):
+        return False
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except OSError:
+                pass
+
+
+def _spawn_detached(cmd: Sequence[str], *, platform: str | None = None) -> subprocess.Popen[bytes]:
+    plat = (sys.platform if platform is None else platform).strip().lower()
+    if plat in ("win32", "windows"):
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+            subprocess, "DETACHED_PROCESS", 0
+        )
+        return subprocess.Popen(
+            list(cmd),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+            close_fds=True,
+        )
+    return subprocess.Popen(
+        list(cmd),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+
+
+def ensure_service_running(
+    conn_file: Path | None = None,
+    *,
+    python_exe: str | Path | None = None,
+    wait_s: float = 4.0,
+    poll_interval_s: float = 0.1,
+    timeout: float = 0.5,
+    spawner: Spawner | None = None,
+    platform: str | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    sleeper: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Ensure the background voice service is running; spawn detached if absent.
+
+    Returns True once `is_service_running(conn_file)` succeeds within `wait_s`.
+    """
+    target = Path(conn_file) if conn_file is not None else default_connection_file()
+    if is_service_running(target, timeout=timeout):
+        return True
+
+    plat = (sys.platform if platform is None else platform).strip().lower()
+    if plat in ("win32", "windows"):
+        exe = resolve_pythonw(python_exe)
+    else:
+        exe = Path(python_exe) if python_exe is not None else Path(sys.executable)
+
+    cmd = [str(exe), "-m", "vela", "run"]
+    try:
+        if spawner is not None:
+            spawner(cmd)
+        else:
+            _spawn_detached(cmd, platform=plat)
+    except OSError:
+        return False
+
+    deadline = clock() + max(0.0, float(wait_s))
+    if is_service_running(target, timeout=timeout):
+        return True
+    while clock() < deadline:
+        remaining = deadline - clock()
+        if remaining <= 0:
+            break
+        sleeper(min(poll_interval_s, remaining))
+        if is_service_running(target, timeout=timeout):
+            return True
+    return False
+
+
+def start_app(
+    open_wizard: bool = False,
+    open_settings: bool = False,
+    *,
+    connection_file: Path | None = None,
+    wait_s: float = 4.0,
+) -> int:
+    """Ensure the voice service is running, then launch the tray + orb UI."""
+    ensure_service_running(connection_file, wait_s=wait_s)
+    from vela.ui.app import run_ui
+
+    return run_ui(
+        demo=False,
+        open_wizard=open_wizard,
+        open_settings=open_settings,
+        connection_file=connection_file,
+    )
