@@ -267,6 +267,14 @@ def test_orb_overlay_offscreen_render_and_timer_discipline() -> None:
     assert orb_amber_counts[AssistantState.CONFIRMING] > 80
     assert orb_amber_counts[AssistantState.LISTENING] == 0
 
+    # Subtitle stylesheet must reset from amber back to muted after confirmation
+    overlay.set_confirmation("Move 'draft.txt' to Trash?")
+    assert "245, 158, 11" in overlay._sub_label.styleSheet()
+    overlay.set_state(AssistantState.LISTENING)
+    overlay.set_transcript("Hello", "வணக்கம்")
+    assert "245, 158, 11" not in overlay._sub_label.styleSheet()
+    assert overlay._sub_label.isVisible()
+
     # Error display should not crash and stays renderable
     overlay.set_error("Microphone disconnected")
     app.processEvents()

@@ -298,6 +298,10 @@ if _HAS_QT:
                 f"color: {TEXT_PRIMARY}; font-family: {FONT_FAMILY_UI}; "
                 "font-size: 13px; font-weight: 400; background: transparent; padding: 0 6px;"
             )
+            self._sub_label.setStyleSheet(
+                f"color: {TEXT_MUTED}; font-family: {FONT_FAMILY_UI}; "
+                "font-size: 11px; background: transparent; padding: 0 8px 2px 8px;"
+            )
             self._message_label.setText(en_clean or ta_clean)
             if ta_clean and ta_clean != en_clean:
                 self._sub_label.setText(ta_clean)
