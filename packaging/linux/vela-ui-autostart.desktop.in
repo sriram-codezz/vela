@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Vela
+GenericName=Offline Voice Assistant
+Comment=Start Vela voice assistant and system tray icon at login
+Exec=@VELA_EXEC@ start
+Icon=@VELA_ICON@
+Terminal=false
+Categories=Utility;AudioVideo;
+StartupNotify=false
+StartupWMClass=vela
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=3

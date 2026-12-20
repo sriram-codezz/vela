@@ -16,6 +16,13 @@ python -m venv .venv
 pytest -q -m "not live"
 python -m vela doctor
 ```
+
+### Linux UI setup
+Install UI extras with `.venv/bin/pip install -e ".[ui]"`. On Linux X11, Qt 6's `xcb` plugin also requires `libxcb-cursor0`:
+```
+sudo apt install libxcb-cursor0
+```
+
 Contributors and AI agents: read [AGENTS.md](AGENTS.md) first.
 
 ## Licenses

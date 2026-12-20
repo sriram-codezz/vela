@@ -1,0 +1,124 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <!-- Rounded square app icon clip -->
+    <clipPath id="squircle-clip">
+      <rect x="8" y="8" width="240" height="240" rx="54" ry="54"/>
+    </clipPath>
+
+    <!-- Soft circular feather clip for plasma orb -->
+    <radialGradient id="halo-grad" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#EBEBF0" stop-opacity="0.28"/>
+      <stop offset="45%" stop-color="#D7D7DE" stop-opacity="0.14"/>
+      <stop offset="78%" stop-color="#B4B4BE" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Soft outer spherical mist shell -->
+    <radialGradient id="shell-grad" cx="50%" cy="50%" r="50%" fx="53%" fy="47%">
+      <stop offset="0%" stop-color="#DCDCE2" stop-opacity="0.10"/>
+      <stop offset="58%" stop-color="#C8C8D0" stop-opacity="0.08"/>
+      <stop offset="84%" stop-color="#E8E8EE" stop-opacity="0.24"/>
+      <stop offset="94%" stop-color="#D2D2DA" stop-opacity="0.11"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Organic swirling nebula lobe gradients with eccentric focal highlights -->
+    <radialGradient id="lobe-1" cx="50%" cy="50%" r="50%" fx="74%" fy="46%">
+      <stop offset="0%" stop-color="#F6F6FA" stop-opacity="0.58"/>
+      <stop offset="38%" stop-color="#E0E0E8" stop-opacity="0.34"/>
+      <stop offset="70%" stop-color="#C0C0CA" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="lobe-2" cx="50%" cy="50%" r="50%" fx="76%" fy="54%">
+      <stop offset="0%" stop-color="#F2F2F7" stop-opacity="0.50"/>
+      <stop offset="40%" stop-color="#D8D8E2" stop-opacity="0.28"/>
+      <stop offset="72%" stop-color="#B6B6C2" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="lobe-3" cx="50%" cy="50%" r="50%" fx="78%" fy="48%">
+      <stop offset="0%" stop-color="#EFEFF5" stop-opacity="0.44"/>
+      <stop offset="42%" stop-color="#D2D2DC" stop-opacity="0.23"/>
+      <stop offset="74%" stop-color="#AEAEBA" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Feathered crescent rim sweep -->
+    <radialGradient id="crescent-rim" cx="50%" cy="50%" r="50%" fx="82%" fy="50%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset="38%" stop-color="#D2D2DC" stop-opacity="0.08"/>
+      <stop offset="66%" stop-color="#EEEEF4" stop-opacity="0.34"/>
+      <stop offset="82%" stop-color="#E1E1E8" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Chiaroscuro shadow trough for 3D depth -->
+    <radialGradient id="shadow-trough" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#000000" stop-opacity="0.42"/>
+      <stop offset="55%" stop-color="#000000" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Multi-stage luminous pure-white central core -->
+    <radialGradient id="core-bloom" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.72"/>
+      <stop offset="38%" stop-color="#F2F2F6" stop-opacity="0.32"/>
+      <stop offset="72%" stop-color="#D2D2DA" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="core-pearl" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="1"/>
+      <stop offset="44%" stop-color="#FCFCFF" stop-opacity="0.94"/>
+      <stop offset="70%" stop-color="#E8E8EE" stop-opacity="0.58"/>
+      <stop offset="90%" stop-color="#CDCDD4" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+
+    <filter id="soft-blur" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="3.5"/>
+    </filter>
+  </defs>
+
+  <!-- Pure-black rounded square base -->
+  <rect x="8" y="8" width="240" height="240" rx="54" ry="54" fill="#000000"/>
+
+  <!-- Luminous monochrome swirling plasma orb -->
+  <g clip-path="url(#squircle-clip)">
+    <!-- 1. Outer atmospheric twilight halo -->
+    <circle cx="128" cy="128" r="102" fill="url(#halo-grad)"/>
+
+    <!-- 2. Outer circular mist shell -->
+    <circle cx="128" cy="128" r="82" fill="url(#shell-grad)"/>
+
+    <!-- 3. Three organic swirling nebula/crescent lobes -->
+    <g filter="url(#soft-blur)" style="mix-blend-mode:screen">
+      <g transform="translate(141 120) rotate(24)">
+        <ellipse cx="0" cy="0" rx="68" ry="53" fill="url(#lobe-1)"/>
+        <ellipse cx="0" cy="0" rx="68" ry="53" fill="url(#crescent-rim)"/>
+      </g>
+      <g transform="translate(115 138) rotate(148)">
+        <ellipse cx="0" cy="0" rx="62" ry="49" fill="url(#lobe-2)"/>
+        <ellipse cx="0" cy="0" rx="62" ry="49" fill="url(#crescent-rim)"/>
+      </g>
+      <g transform="translate(122 114) rotate(264)">
+        <ellipse cx="0" cy="0" rx="58" ry="45" fill="url(#lobe-3)"/>
+        <ellipse cx="0" cy="0" rx="58" ry="45" fill="url(#crescent-rim)"/>
+      </g>
+    </g>
+
+    <!-- 4. Chiaroscuro shadow trough for spherical depth -->
+    <circle cx="116" cy="136" r="38" fill="url(#shadow-trough)"/>
+
+    <!-- 5. Luminous pure-white central core -->
+    <circle cx="131" cy="126" r="56" fill="url(#core-bloom)"/>
+    <ellipse cx="131" cy="126" rx="28" ry="26" transform="rotate(-18 131 126)" fill="url(#core-pearl)"/>
+    <circle cx="131" cy="126" r="15" fill="#FFFFFF" fill-opacity="0.96"/>
+  </g>
+
+  <!-- Subtle obsidian hairline border for legibility on dark and light panels -->
+  <rect x="8.75" y="8.75" width="238.5" height="238.5" rx="53.25" ry="53.25"
+        fill="none" stroke="#26262C" stroke-width="1.5"/>
+</svg>

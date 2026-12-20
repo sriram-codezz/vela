@@ -4,17 +4,21 @@
 
 [audio]
 input_device = ""          # "" = system default; set by the first-run wizard
+output_device = ""         # "" = system default
 sample_rate = 16000
 pause_media_while_listening = true
 
 [wake]
 model = "hey_jarvis"       # temporary; replaced by our own "hey_vela" in v1.1
-threshold = 0.5            # raise if it wakes up by itself
+threshold = 0.35           # lower for accented speech; raise if it wakes up by itself
 whistle_enabled = false    # v1.1
 
 [vad]
+speech_threshold = 0.30    # Silero VAD speech probability threshold (HPF silence max ~0.045)
 end_of_speech_ms = 700     # silence that ends a command
 max_command_s = 15
+no_speech_timeout_s = 10.0 # auto-close post-wake listening after 10 s of silence
+follow_up_s = 10.0         # quiet follow-up listening window after a reply (0 disables)
 
 [speech]
 languages = ["ta", "en"]   # language packs in vela/lang/<code>/
