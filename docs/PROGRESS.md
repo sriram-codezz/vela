@@ -12,3 +12,4 @@ One line per merged PR: `date | machine | PR | what changed`.
 - 2026-12-20 | windows | #6 | Windows `open_path`, `open_url` (http/https only), `move_to_trash` (`SHFileOperationW` + `FOF_ALLOWUNDO`), `known_folders` (`SHGetKnownFolderPath`) + tests.
 - 2026-12-20 | windows | #7 | Windows `power`, `is_screen_locked` (`OpenInputDesktop`), `set_brightness` (WMI `WmiMonitorBrightnessMethods`) + tests.
 - 2026-12-20 | windows | #8 | Windows `set_self_priority` (`BELOW_NORMAL`/`ABOVE_NORMAL`) and `notify` (WinRT toast / tray balloon fallback) + tests; all `WindowsPlatform` methods complete.
+- 2026-12-20 | linux | #19 | Lock Phase 1 speech stack: English + Tanglish scope (no pure Tamil), Whisper-base.en + IndicConformer, 120 Hz HPF audio preprocessor.

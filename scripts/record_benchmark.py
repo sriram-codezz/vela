@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Record the 30 Phase 1 benchmark sentences (Tamil, English, mixed).
+"""Record the 20 Phase 1 benchmark sentences (English and Tanglish / mixed).
 
 Recordings are saved locally in ./recordings/ (gitignored — never pushed to GitHub).
 Re-run at any time to resume skipped or remaining sentences.
@@ -35,13 +35,17 @@ def list_input_devices() -> list[tuple[int, str, int]]:
 
 def record_clip(device: int | None, max_seconds: float = 8.0) -> bytes:
     """Record 16 kHz mono int16 PCM until user presses Enter or max_seconds elapses."""
+    import time
+
     import numpy as np
     import sounddevice as sd
 
     chunks: list[np.ndarray] = []
+    ready = False
 
     def callback(indata, frames, time_info, status):  # noqa: ARG001
-        chunks.append(indata.copy())
+        if ready:
+            chunks.append(indata.copy())
 
     with sd.InputStream(
         samplerate=SAMPLE_RATE,
@@ -50,6 +54,9 @@ def record_clip(device: int | None, max_seconds: float = 8.0) -> bytes:
         device=device,
         callback=callback,
     ):
+        # Skip initial 200 ms so hardware open-stream click/pop is never captured.
+        time.sleep(0.2)
+        ready = True
         input("  Recording... speak now, then press Enter to stop ")
 
     if not chunks:
@@ -85,7 +92,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT_DIR, help="Output WAV folder")
     parser.add_argument("--list-devices", action="store_true", help="List microphones and exit")
     parser.add_argument("--redo", action="store_true", help="Re-record already saved clips")
-    parser.add_argument("--only", choices=["mixed", "en", "ta"], help="Record only one category")
+    parser.add_argument("--only", choices=["mixed", "en"], help="Record only one category")
     args = parser.parse_args(argv)
 
     if args.list_devices:

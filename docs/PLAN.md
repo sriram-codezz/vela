@@ -6,8 +6,8 @@ Vela is a public, free, offline-first voice assistant for **Windows (main target
 
 | # | Topic | Decision |
 |---|---|---|
-| 1 | How you speak | Mostly Tamil and English mixed in one sentence ("Chrome open pannu") |
-| 2 | Speech to text | **Run both recognisers (Tamil IndicConformer and English FastConformer) on every sentence.** Use whichever transcript matches a command rule; if neither matches, use the more confident one. **Whisper language detection is dropped.** |
+| 1 | How you speak | English and Tanglish (mixed Tamil + English, e.g. "Chrome open pannu"); pure formal Tamil dropped from v1 after Phase 1 |
+| 2 | Speech to text | **Run both recognisers (Tamil IndicConformer int8 + English Whisper-base.en int8) in parallel on every sentence after DC removal + 120 Hz high-pass filtering.** Locked in after Phase 1 benchmark (559 MB full active stack, 0.48 s parallel dual-STT). **Whisper language detection is dropped.** |
 | 3 | Reply language | **Always English.** The Tamil voice is dropped; only Piper `en_US-lessac` is used |
 | 4–5 | AI model | Full-quality local model (llama3.2:3b or similar). It loads only when needed and unloads after 5 minutes idle |
 | 6 | Not slowing other apps | Apps are never frozen. While Vela is active it gets top CPU priority (Linux cgroup weight, Windows priority class). Music and video pause or get quieter while it listens, then resume. When idle, only the wake word and silence detector stay loaded |
