@@ -17,6 +17,7 @@ from pathlib import Path
 _INDIC_BASE = (
     "https://huggingface.co/parismitaglobalsolutions/indicconformer-sherpa-onnx/resolve/main"
 )
+_WHISPER_BASE_EN = "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base.en/resolve/main"
 _SHERPA_REL = "https://github.com/k2-fsa/sherpa-onnx/releases/download"
 _OWW_REL = "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1"
 
@@ -57,13 +58,23 @@ MODELS: dict[str, ModelSpec] = {
     "stt_en": ModelSpec(
         id="stt_en",
         group="stt",
-        description="English NeMo FastConformer CTC (int8 ONNX, NVIDIA)",
-        approx_mb=175,
-        license="CC-BY-4.0 (weights) / Apache-2.0 (export)",
+        description="English Whisper-base.en (int8 ONNX, OpenAI/sherpa-onnx)",
+        approx_mb=154,
+        license="MIT",
         commercial_safe=True,
         files=(
-            ModelFile(f"{_INDIC_BASE}/en/model.int8.onnx", "stt/en/model.int8.onnx"),
-            ModelFile(f"{_INDIC_BASE}/en/tokens.txt", "stt/en/tokens.txt"),
+            ModelFile(
+                f"{_WHISPER_BASE_EN}/base.en-encoder.int8.onnx",
+                "stt/en_whisper/encoder.int8.onnx",
+            ),
+            ModelFile(
+                f"{_WHISPER_BASE_EN}/base.en-decoder.int8.onnx",
+                "stt/en_whisper/decoder.int8.onnx",
+            ),
+            ModelFile(
+                f"{_WHISPER_BASE_EN}/base.en-tokens.txt",
+                "stt/en_whisper/tokens.txt",
+            ),
         ),
     ),
     "vad": ModelSpec(

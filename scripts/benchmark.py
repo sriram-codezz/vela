@@ -19,6 +19,7 @@ import wave
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from vela.audio.preprocess import clean_speech_audio
 from vela.config import load_config
 from vela.speech.benchmark import (
     BenchmarkSummary,
@@ -127,19 +128,23 @@ def run_benchmark(
     gc.collect()
     idle_ram_mb = _rss_mb()
 
-    # 2. Load Tamil + English ONNX recognizers and measure load time + active extra RAM.
-    per_model_threads = max(1, threads // 2) if parallel else threads
+    # 2. Load Tamil (IndicConformer) + English (Whisper-base.en) ONNX recognizers.
+    ta_threads = max(1, min(2, threads // 2)) if parallel else threads
+    en_threads = max(1, threads - ta_threads) if parallel else threads
     t0 = time.perf_counter()
     rec_ta = sherpa_onnx.OfflineRecognizer.from_nemo_ctc(
         model=str(models_dir / "stt/ta/model.int8.onnx"),
         tokens=str(models_dir / "stt/ta/tokens.txt"),
-        num_threads=per_model_threads,
+        num_threads=ta_threads,
         decoding_method="greedy_search",
     )
-    rec_en = sherpa_onnx.OfflineRecognizer.from_nemo_ctc(
-        model=str(models_dir / "stt/en/model.int8.onnx"),
-        tokens=str(models_dir / "stt/en/tokens.txt"),
-        num_threads=per_model_threads,
+    rec_en = sherpa_onnx.OfflineRecognizer.from_whisper(
+        encoder=str(models_dir / "stt/en_whisper/encoder.int8.onnx"),
+        decoder=str(models_dir / "stt/en_whisper/decoder.int8.onnx"),
+        tokens=str(models_dir / "stt/en_whisper/tokens.txt"),
+        language="en",
+        task="transcribe",
+        num_threads=en_threads,
         decoding_method="greedy_search",
     )
     stt_load_s = time.perf_counter() - t0
@@ -177,6 +182,7 @@ def run_benchmark(
                 if not wav_path.is_file():
                     continue
                 audio, sr = _read_wav_float32(wav_path)
+                audio = clean_speech_audio(audio, sr)
                 ta_t, en_t, dt = _decode_pair(rec_ta, rec_en, audio, sr, pool)
                 matched, by = score_transcripts(ta_t, en_t, item["keywords"])
                 results.append(

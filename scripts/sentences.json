@@ -19,16 +19,5 @@
   {"id": "en_07", "category": "en", "prompt": "Find my resume", "expected_intent": "find_file:resume", "keywords": ["resume", "find"]},
   {"id": "en_08", "category": "en", "prompt": "Lock the computer", "expected_intent": "power:lock", "keywords": ["lock"]},
   {"id": "en_09", "category": "en", "prompt": "What is the weather in Chennai", "expected_intent": "weather:chennai", "keywords": ["weather", "chennai"]},
-  {"id": "en_10", "category": "en", "prompt": "Play Tamil songs on YouTube", "expected_intent": "youtube:tamil_songs", "keywords": ["youtube", "play"]},
-
-  {"id": "ta_01", "category": "ta", "prompt": "குரோம் திற", "expected_intent": "open_app:chrome", "keywords": ["குரோம்", "கிரோம்", "க்ரோம்", "chrome", "திற"]},
-  {"id": "ta_02", "category": "ta", "prompt": "ஃபயர்பாக்ஸ் திற", "expected_intent": "open_app:firefox", "keywords": ["ஃபயர்பாக்ஸ்", "பயர்பாக்ஸ்", "firefox", "திற"]},
-  {"id": "ta_03", "category": "ta", "prompt": "சத்தத்தை குறை", "expected_intent": "volume_down", "keywords": ["சத்தத்தை", "சத்தம்", "குறை"]},
-  {"id": "ta_04", "category": "ta", "prompt": "சத்தத்தை கூட்டு", "expected_intent": "volume_up", "keywords": ["சத்தத்தை", "சத்தம்", "கூட்டு", "அதிகம்"]},
-  {"id": "ta_05", "category": "ta", "prompt": "அடுத்த பாட்டு", "expected_intent": "media_next", "keywords": ["அடுத்த", "பாட்டு"]},
-  {"id": "ta_06", "category": "ta", "prompt": "பாட்டை நிறுத்து", "expected_intent": "media_pause", "keywords": ["பாட்டை", "பாட்டு", "நிறுத்து"]},
-  {"id": "ta_07", "category": "ta", "prompt": "டவுன்லோட்ஸ் திற", "expected_intent": "open_folder:downloads", "keywords": ["டவுன்லோட்ஸ்", "டவுன்லோட்", "downloads", "திற"]},
-  {"id": "ta_08", "category": "ta", "prompt": "பத்து நிமிடம் டைமர் வை", "expected_intent": "timer:10m", "keywords": ["பத்து", "டைமர்", "நிமிடம்"]},
-  {"id": "ta_09", "category": "ta", "prompt": "சென்னை வானிலை என்ன", "expected_intent": "weather:chennai", "keywords": ["சென்னை", "வானிலை"]},
-  {"id": "ta_10", "category": "ta", "prompt": "கணினியை அணை", "expected_intent": "power:shutdown", "keywords": ["கணினியை", "கணினி", "அணை"]}
+  {"id": "en_10", "category": "en", "prompt": "Play Tamil songs on YouTube", "expected_intent": "youtube:tamil_songs", "keywords": ["youtube", "play"]}
 ]

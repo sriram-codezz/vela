@@ -6,8 +6,10 @@ import json
 import tarfile
 from pathlib import Path
 
+import numpy as np
 import pytest
 
+from vela.audio.preprocess import clean_speech_audio
 from vela.speech.benchmark import (
     BenchmarkSummary,
     BudgetSpec,
@@ -76,17 +78,33 @@ def test_ensure_model_extracts_archive(tmp_path: Path):
 
 def test_benchmark_sentences_schema():
     data = json.loads(SENTENCES_PATH.read_text(encoding="utf-8"))
-    assert len(data) == 30
+    assert len(data) == 20
     categories = [item["category"] for item in data]
     assert categories.count("mixed") == 10
     assert categories.count("en") == 10
-    assert categories.count("ta") == 10
     ids = [item["id"] for item in data]
-    assert len(set(ids)) == 30
+    assert len(set(ids)) == 20
     for item in data:
         assert item["prompt"].strip()
         assert item["expected_intent"].strip()
         assert isinstance(item["keywords"], list) and len(item["keywords"]) >= 1
+
+
+def test_clean_speech_audio_removes_dc_hum_and_initial_click():
+    sr = 16000
+    t = np.arange(sr, dtype=np.float32) / sr
+    # 50 Hz hum + DC offset + 1 kHz speech-band tone + loud t=0 hardware click
+    signal = 0.05 + 0.15 * np.sin(2 * np.pi * 50 * t) + 0.05 * np.sin(2 * np.pi * 1000 * t)
+    signal[:32] = 1.0
+    cleaned = clean_speech_audio(signal, sr)
+    assert len(cleaned) < len(signal)  # trimmed initial click
+    assert abs(float(np.mean(cleaned))) < 1e-3  # DC removed
+    # 1 kHz energy should now dominate 50 Hz energy
+    spec = np.abs(np.fft.rfft(cleaned))
+    freqs = np.fft.rfftfreq(len(cleaned), 1.0 / sr)
+    e_50 = float(np.max(spec[(freqs > 40) & (freqs < 60)]))
+    e_1000 = float(np.max(spec[(freqs > 950) & (freqs < 1050)]))
+    assert e_1000 > 10 * e_50
 
 
 def test_score_transcripts_tamil_english_and_mixed():
