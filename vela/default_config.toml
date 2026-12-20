@@ -17,7 +17,8 @@ whistle_enabled = false    # v1.1
 speech_threshold = 0.30    # Silero VAD speech probability threshold (HPF silence max ~0.045)
 end_of_speech_ms = 700     # silence that ends a command
 max_command_s = 15
-follow_up_s = 6.0          # quiet follow-up listening window after a reply (0 disables)
+no_speech_timeout_s = 10.0 # auto-close post-wake listening after 10 s of silence
+follow_up_s = 10.0         # quiet follow-up listening window after a reply (0 disables)
 
 [speech]
 languages = ["ta", "en"]   # language packs in vela/lang/<code>/

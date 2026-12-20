@@ -1126,3 +1126,188 @@ def test_cmd_run_drains_mic_on_wake_and_each_follow_up_turn(
     out = capsys.readouterr().out
     assert "follow_up=6.0s" in out
     assert "[follow-up]" in out
+
+
+def test_default_config_sets_10s_no_speech_and_follow_up_timeouts():
+    from vela.config import load_config
+
+    cfg = load_config()
+    assert cfg["vad"]["no_speech_timeout_s"] == pytest.approx(10.0)
+    assert cfg["vad"]["follow_up_s"] == pytest.approx(10.0)
+
+
+def test_voice_service_no_speech_10s_timeout_returns_cleanly_to_idle():
+    from vela.config import load_config
+
+    cfg = load_config()
+    plat = FakePlatform()
+    wake = FakeWake([0.90])
+    # 312 frames at 32 ms/frame = 9.984 s (~10.0 s no-speech timeout)
+    expected_frames = round((10.0 * 1000.0) / ((VAD_FRAME_SAMPLES * 1000.0) / 16000.0))
+    vad = FakeVad([0.02] * (expected_frames + 5))
+    stt = SequenceStt([])
+    tts = FakeTts()
+    events: list[ServiceEvent] = []
+
+    svc = VoiceService(
+        platform=plat,
+        wake=wake,
+        vad=vad,
+        stt=stt,
+        tts=tts,
+        play_audio=lambda _w, _s: None,
+        router=CommandRouter(plat),
+        safety=SafetyGate(plat),
+        speaker=FakeSpeaker(),
+        owner_voiceprint=_owner_vp(),
+        config=cfg,
+        on_event=events.append,
+    )
+    assert svc.no_speech_timeout_s == pytest.approx(10.0)
+    assert svc.follow_up_s == pytest.approx(10.0)
+
+    # Wake -> enters LISTENING with ~10s countdown.
+    assert svc.feed_frame(_frame()) is None
+    assert svc.state == AssistantState.LISTENING
+    assert svc.listening_countdown_s == pytest.approx(
+        expected_frames * (VAD_FRAME_SAMPLES / 16000.0)
+    )
+
+    # First (expected_frames - 1) silence frames stay in LISTENING.
+    for _ in range(expected_frames - 1):
+        assert svc.feed_frame(_frame(0.0)) is None
+        assert svc.state == AssistantState.LISTENING
+
+    # Final silence frame hits 10s no_speech_timeout_s -> cleanly returns to IDLE.
+    assert svc.feed_frame(_frame(0.0)) is None
+    assert svc.state == AssistantState.IDLE
+    assert svc.in_follow_up is False
+    assert stt.calls == 0
+    assert tts.spoken == []
+    assert ("resume_media", (("spotify",),)) in plat.calls
+    assert plat.calls[-1] == ("set_self_priority", (Priority.BACKGROUND,))
+    assert any(e.type == "transcript" and e.payload.get("empty") is True for e in events)
+    assert events[-1].type == "state" and events[-1].state == AssistantState.IDLE
+
+    # Omitting no_speech_timeout_s from config preserves the 5.0 s fallback.
+    svc_fallback = VoiceService(
+        platform=FakePlatform(),
+        wake=FakeWake([]),
+        vad=FakeVad([]),
+        stt=SequenceStt([]),
+        tts=FakeTts(),
+        play_audio=lambda _w, _s: None,
+        config={"vad": {}},
+    )
+    assert svc_fallback.no_speech_timeout_s == pytest.approx(5.0)
+
+
+def test_handle_ipc_command_dismiss_exits_listening_follow_up_and_confirming_to_idle():
+    # 1. Dismiss during initial post-wake LISTENING aborts cleanly to IDLE.
+    plat = FakePlatform()
+    events: list[ServiceEvent] = []
+    stt = SequenceStt([TranscriptPair(ta="", en="Open Firefox")])
+    tts = FakeTts()
+    cfg = _base_config()
+    cfg["vad"]["no_speech_timeout_s"] = 10.0
+    cfg["vad"]["follow_up_s"] = 10.0
+
+    svc = VoiceService(
+        platform=plat,
+        wake=FakeWake([0.90]),
+        vad=FakeVad([0.02] * 20),
+        stt=stt,
+        tts=tts,
+        play_audio=lambda _w, _s: None,
+        router=CommandRouter(plat),
+        safety=SafetyGate(plat),
+        speaker=FakeSpeaker(),
+        owner_voiceprint=_owner_vp(),
+        config=cfg,
+        on_event=events.append,
+    )
+
+    assert svc.feed_frame(_frame()) is None
+    assert svc.state == AssistantState.LISTENING
+
+    ack = svc.handle_ipc_command({"cmd": "dismiss"})
+    assert ack["type"] == "ack"
+    assert ack["cmd"] == "dismiss"
+    assert ack["ok"] is True
+    assert ack["queued"] is True
+
+    # Consumed on next audio frame -> cleanly returns to IDLE without calling STT/TTS.
+    assert svc.feed_frame(_frame()) is None
+    assert svc.state == AssistantState.IDLE
+    assert svc.in_follow_up is False
+    assert stt.calls == 0
+    assert tts.spoken == []
+    assert ("resume_media", (("spotify",),)) in plat.calls
+    assert plat.calls[-1] == ("set_self_priority", (Priority.BACKGROUND,))
+
+    # Dismissing when already IDLE is an idempotent no-op and clears any queued wake.
+    svc.handle_ipc_command({"cmd": "trigger_wake"})
+    idle_ack = svc.handle_ipc_command({"cmd": "dismiss"})
+    assert idle_ack["ok"] is True
+    assert idle_ack["queued"] is False
+    assert idle_ack["state"] == "idle"
+    assert svc.consume_pending_wake() is False
+    assert svc.state == AssistantState.IDLE
+
+    # 2. Dismiss during post-reply follow-up exits LISTENING(follow_up) back to IDLE.
+    plat2 = FakePlatform()
+    svc2 = VoiceService(
+        platform=plat2,
+        wake=FakeWake([0.90]),
+        vad=FakeVad([0.8, 0.8, 0.05, 0.05, 0.05, 0.05, 0.02, 0.02]),
+        stt=SequenceStt([TranscriptPair(ta="", en="Open Firefox")]),
+        tts=FakeTts(),
+        play_audio=lambda _w, _s: None,
+        router=CommandRouter(plat2),
+        safety=SafetyGate(plat2),
+        speaker=FakeSpeaker(),
+        owner_voiceprint=_owner_vp(),
+        config=cfg,
+    )
+    assert svc2.feed_frame(_frame()) is None
+    assert _feed_until_reply(svc2, amp=0.25) is not None
+    assert svc2.state == AssistantState.LISTENING
+    assert svc2.in_follow_up is True
+
+    fu_ack = svc2.handle_ipc_command({"cmd": "dismiss"})
+    assert fu_ack["ok"] is True
+    assert fu_ack["queued"] is True
+    assert svc2.feed_frame(_frame()) is None
+    assert svc2.state == AssistantState.IDLE
+    assert svc2.in_follow_up is False
+    assert ("resume_media", (("spotify",),)) in plat2.calls
+    assert plat2.calls[-1] == ("set_self_priority", (Priority.BACKGROUND,))
+
+    # 3. Dismiss during CONFIRMING cancels pending risky action and returns to IDLE.
+    plat3 = FakePlatform()
+    safety3 = SafetyGate(plat3)
+    svc3 = VoiceService(
+        platform=plat3,
+        wake=FakeWake([0.90]),
+        vad=FakeVad([0.8, 0.8, 0.05, 0.05, 0.05, 0.05, 0.02]),
+        stt=SequenceStt([TranscriptPair(ta="", en="Restart the computer")]),
+        tts=FakeTts(),
+        play_audio=lambda _w, _s: None,
+        router=CommandRouter(plat3),
+        safety=safety3,
+        speaker=FakeSpeaker(),
+        owner_voiceprint=_owner_vp(),
+        config=cfg,
+    )
+    assert svc3.feed_frame(_frame()) is None
+    assert _feed_until_reply(svc3, amp=0.25) is not None
+    assert svc3.state == AssistantState.CONFIRMING
+    assert safety3.has_pending is True
+
+    conf_ack = svc3.handle_ipc_command({"cmd": "dismiss"})
+    assert conf_ack["ok"] is True
+    assert conf_ack["queued"] is True
+    assert svc3.feed_frame(_frame()) is None
+    assert svc3.state == AssistantState.IDLE
+    assert safety3.has_pending is False
+    assert not any(name == "power" for name, _ in plat3.calls)

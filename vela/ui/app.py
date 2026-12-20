@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from vela.service.state import AssistantState
+from vela.ui.overlay import orb_visibility_action
 
 PYSIDE6_INSTALL_HINT = 'PySide6 is not installed. Install UI extras with:\n  pip install -e ".[ui]"'
 XCB_CURSOR_INSTALL_HINT = (
@@ -84,6 +85,76 @@ def _demo_phase_level(state: AssistantState, elapsed_s: float) -> float:
     return 0.0
 
 
+class OrbLifecycleController:
+    """Coordinates wake-show, IDLE dissolve auto-hide, and Esc/dismiss IPC."""
+
+    def __init__(
+        self,
+        *,
+        overlay: Any,
+        tray: Any,
+        bridge: Any | None = None,
+        demo: bool = False,
+    ) -> None:
+        self._overlay = overlay
+        self._tray = tray
+        self._bridge = bridge
+        self._demo = bool(demo)
+        self.orb_visible: bool = False
+
+    def set_bridge(self, bridge: Any | None) -> None:
+        self._bridge = bridge
+
+    def start(self) -> None:
+        """Show orb immediately in `--demo`; start hidden in tray (0% CPU) in normal mode."""
+        if self._demo:
+            self.show_orb()
+        else:
+            self.orb_visible = False
+            self._tray.set_orb_visible(False)
+
+    def show_orb(self) -> None:
+        self.orb_visible = True
+        self._overlay.show_orb()
+        self._tray.set_orb_visible(True)
+
+    def hide_orb(self) -> None:
+        self.orb_visible = False
+        self._overlay.hide_orb()
+        self._tray.set_orb_visible(False)
+
+    def on_orb_hidden(self) -> None:
+        self.orb_visible = False
+        self._tray.set_orb_visible(False)
+
+    def toggle_orb(self) -> None:
+        if self.orb_visible:
+            self.hide_orb()
+        else:
+            self.show_orb()
+
+    def on_dismiss(self) -> None:
+        """Handle Esc / close button: notify voice service (if connected) and hide to tray."""
+        if self._bridge is not None and getattr(self._bridge, "is_connected", False):
+            self._bridge.send_command({"cmd": "dismiss"})
+        self.hide_orb()
+
+    def on_state(self, state: AssistantState, follow_up: bool) -> None:
+        """Sync overlay + tray with service state and auto-show / dissolve in normal mode."""
+        self._overlay.set_state(state, follow_up=follow_up)
+        self._tray.set_state(state, follow_up=follow_up)
+        action = orb_visibility_action(
+            state,
+            currently_visible=self.orb_visible,
+            is_dissolving=bool(getattr(self._overlay, "is_dissolving", False)),
+            demo=self._demo,
+        )
+        if action == "show":
+            self.show_orb()
+        elif action == "dissolve":
+            self._overlay.dissolve_and_hide()
+
+
 def run_ui(
     demo: bool = False,
     open_wizard: bool = False,
@@ -121,24 +192,8 @@ def run_ui(
     overlay = OrbOverlay()
     tray = VelaTrayIcon()
 
-    orb_visible = {"value": True}
+    lifecycle = OrbLifecycleController(overlay=overlay, tray=tray, demo=demo)
     active_dialogs: dict[str, Any] = {"settings": None, "wizard": None}
-
-    def _show_orb() -> None:
-        orb_visible["value"] = True
-        overlay.show_orb()
-        tray.set_orb_visible(True)
-
-    def _hide_orb() -> None:
-        orb_visible["value"] = False
-        overlay.hide_orb()
-        tray.set_orb_visible(False)
-
-    def _toggle_orb() -> None:
-        if orb_visible["value"]:
-            _hide_orb()
-        else:
-            _show_orb()
 
     def _open_settings() -> None:
         existing = active_dialogs["settings"]
@@ -167,8 +222,9 @@ def run_ui(
         wiz.activateWindow()
 
     overlay.settings_requested.connect(_open_settings)
-    overlay.dismiss_requested.connect(_hide_orb)
-    tray.toggle_orb_requested.connect(_toggle_orb)
+    overlay.dismiss_requested.connect(lifecycle.on_dismiss)
+    overlay.orb_hidden.connect(lifecycle.on_orb_hidden)
+    tray.toggle_orb_requested.connect(lifecycle.toggle_orb)
     tray.settings_requested.connect(_open_settings)
     tray.wizard_requested.connect(_open_wizard)
 
@@ -232,7 +288,7 @@ def run_ui(
                 _apply_demo_step((step_idx + 1) % len(demo_steps))
 
         tray.set_connected(True)
-        tray.wake_requested.connect(lambda: (_show_orb(), _apply_demo_step(1)))
+        tray.wake_requested.connect(lambda: (lifecycle.show_orb(), _apply_demo_step(1)))
         demo_timer = QTimer()
         demo_timer.setInterval(50)
         demo_timer.timeout.connect(_tick_demo)
@@ -240,14 +296,9 @@ def run_ui(
         demo_timer.start()
     else:
         bridge = IpcBridge(connection_file=connection_file)
+        lifecycle.set_bridge(bridge)
 
-        def _on_state(state: AssistantState, follow_up: bool) -> None:
-            overlay.set_state(state, follow_up=follow_up)
-            tray.set_state(state, follow_up=follow_up)
-            if state != AssistantState.IDLE and not orb_visible["value"]:
-                _show_orb()
-
-        bridge.state_changed.connect(_on_state)
+        bridge.state_changed.connect(lifecycle.on_state)
         bridge.confirmation_requested.connect(overlay.set_confirmation)
         bridge.audio_level_changed.connect(overlay.set_audio_level)
         bridge.transcript_received.connect(overlay.set_transcript)
@@ -256,7 +307,7 @@ def run_ui(
         bridge.connected_changed.connect(tray.set_connected)
 
         def _on_wake() -> None:
-            _show_orb()
+            lifecycle.show_orb()
             if not bridge.trigger_wake():
                 overlay.set_error("Voice service is not running. Start it with: python -m vela run")
 
@@ -270,14 +321,14 @@ def run_ui(
         if bridge is not None:
             bridge.stop()
         tray.hide()
-        overlay.hide_orb()
+        lifecycle.hide_orb()
         app.quit()
 
     tray.quit_ui_requested.connect(_quit_ui)
 
     if QSystemTrayIcon.isSystemTrayAvailable():
         tray.show()
-    _show_orb()
+    lifecycle.start()
 
     if open_wizard:
         QTimer.singleShot(0, _open_wizard)

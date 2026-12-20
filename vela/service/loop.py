@@ -159,12 +159,13 @@ class VoiceService:
         self.pause_media = bool(audio_cfg.get("pause_media_while_listening", True))
         self.unload_after_idle_s = float(speech_cfg.get("unload_after_idle_s", 180))
         self.follow_up_s = max(0.0, float(vad_cfg.get("follow_up_s", 0.0)))
+        self.no_speech_timeout_s = max(0.0, float(vad_cfg.get("no_speech_timeout_s", 5.0)))
         self._collector = UtteranceCollector(
             vad,
             speech_threshold=float(vad_cfg.get("speech_threshold", 0.30)),
             end_of_speech_ms=int(vad_cfg.get("end_of_speech_ms", 700)),
             max_command_s=float(vad_cfg.get("max_command_s", 15)),
-            no_speech_timeout_s=float(vad_cfg.get("no_speech_timeout_s", 5.0)),
+            no_speech_timeout_s=self.no_speech_timeout_s,
         )
 
         self.state = AssistantState.IDLE
@@ -176,6 +177,7 @@ class VoiceService:
         self._wake_beep = make_beep()
         self._audio_level_frame_counter = 0
         self._pending_wake = threading.Event()
+        self._pending_dismiss = threading.Event()
 
     @property
     def vad_threshold(self) -> float:
@@ -251,6 +253,24 @@ class VoiceService:
                 "queued": True,
                 "state": self.state.value,
             }
+        if action == "dismiss":
+            self._pending_wake.clear()
+            if self.state == AssistantState.IDLE:
+                return {
+                    "type": "ack",
+                    "cmd": "dismiss",
+                    "ok": True,
+                    "queued": False,
+                    "state": self.state.value,
+                }
+            self._pending_dismiss.set()
+            return {
+                "type": "ack",
+                "cmd": "dismiss",
+                "ok": True,
+                "queued": True,
+                "state": self.state.value,
+            }
         return {
             "type": "error",
             "ok": False,
@@ -265,6 +285,23 @@ class VoiceService:
         self._pending_wake.clear()
         return self.trigger_wake()
 
+    def consume_pending_dismiss(self) -> bool:
+        """Consume a queued IPC dismiss request on the main audio loop thread."""
+        if not self._pending_dismiss.is_set():
+            return False
+        self._pending_dismiss.clear()
+        return self.dismiss()
+
+    def dismiss(self) -> bool:
+        """Abort active listening/follow-up/confirmation and return cleanly to IDLE."""
+        self._pending_wake.clear()
+        self._pending_dismiss.clear()
+        if self.state == AssistantState.IDLE:
+            return False
+        self._collector.reset()
+        self._finish_turn()
+        return True
+
     def trigger_wake(self) -> bool:
         """Transition IDLE -> LISTENING unless screen is locked."""
         if self.state != AssistantState.IDLE:
@@ -273,6 +310,7 @@ class VoiceService:
             self._emit("ignored", reason="screen_locked")
             return False
 
+        self._pending_dismiss.clear()
         self._last_activity = self._clock()
         self._platform.set_self_priority(Priority.ACTIVE)
         if self.pause_media:
@@ -309,6 +347,7 @@ class VoiceService:
                 self._paused_players = []
         finally:
             self.in_follow_up = False
+            self._pending_dismiss.clear()
             self._platform.set_self_priority(Priority.BACKGROUND)
             self._wake.reset()
             self._audio_level_frame_counter = 0
@@ -441,6 +480,14 @@ class VoiceService:
                 if _is_dismiss_utterance(pair):
                     dismissed = True
 
+            if self._pending_dismiss.is_set():
+                self._pending_dismiss.clear()
+                dismissed = True
+                if entering_confirming:
+                    entering_confirming = False
+                    if self._safety is not None:
+                        self._safety.cancel_pending()
+
             if entering_confirming:
                 stay_active = True
             elif (
@@ -468,6 +515,7 @@ class VoiceService:
         Returns the spoken reply string whenever a full turn finishes, else None.
         """
         if self.state == AssistantState.IDLE:
+            self._pending_dismiss.clear()
             if self.consume_pending_wake():
                 return None
             if self._router is not None:
@@ -481,6 +529,8 @@ class VoiceService:
             return None
 
         if self.state in (AssistantState.LISTENING, AssistantState.CONFIRMING):
+            if self.consume_pending_dismiss():
+                return None
             if self._audio_level_frame_counter % 2 == 0:
                 rms = float(np.sqrt(np.mean(np.square(np.asarray(frame_512, dtype=np.float32)))))
                 level = min(1.0, max(0.0, rms * 10.0))

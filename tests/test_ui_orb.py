@@ -13,8 +13,9 @@ import sys
 import pytest
 
 from vela.service.state import AssistantState
+from vela.ui.app import OrbLifecycleController
 from vela.ui.orb import OrbFrame, OrbSimulation
-from vela.ui.overlay import status_label_for_state
+from vela.ui.overlay import DISSOLVE_DURATION_MS, orb_visibility_action, status_label_for_state
 from vela.ui.theme import (
     AMBER_RGB,
     BG_SURFACE,
@@ -186,11 +187,19 @@ def test_modules_importable_without_pyside6() -> None:
         "from vela.service.state import AssistantState\n"
         "from vela.ui.theme import VELA_DARK_QSS\n"
         "from vela.ui.orb import OrbSimulation\n"
-        "from vela.ui.overlay import status_label_for_state\n"
+        "from vela.ui.overlay import orb_visibility_action, status_label_for_state\n"
+        "from vela.ui.app import OrbLifecycleController\n"
         "sim = OrbSimulation(state=AssistantState.SPEAKING, presence=1.0)\n"
         "frame = sim.step(0.033)\n"
         "assert frame.core_radius > 0 and len(VELA_DARK_QSS) > 100\n"
         "assert status_label_for_state(AssistantState.CONFIRMING) == 'CONFIRM — SAY YES OR NO'\n"
+        "assert orb_visibility_action(\n"
+        "    AssistantState.LISTENING, currently_visible=False\n"
+        ") == 'show'\n"
+        "assert orb_visibility_action(\n"
+        "    AssistantState.IDLE, currently_visible=True\n"
+        ") == 'dissolve'\n"
+        "assert OrbLifecycleController is not None\n"
     )
     proc = subprocess.run(
         [sys.executable, "-c", code],
@@ -199,6 +208,153 @@ def test_modules_importable_without_pyside6() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_orb_visibility_action_normal_vs_demo_and_mid_dissolve() -> None:
+    assert DISSOLVE_DURATION_MS == 350
+
+    # Normal mode: hidden in IDLE stays hidden; active states show; visible IDLE dissolves.
+    assert orb_visibility_action(AssistantState.IDLE, currently_visible=False) == "none"
+    for active in (
+        AssistantState.LISTENING,
+        AssistantState.THINKING,
+        AssistantState.CONFIRMING,
+        AssistantState.SPEAKING,
+    ):
+        assert orb_visibility_action(active, currently_visible=False) == "show"
+        assert orb_visibility_action(active, currently_visible=True) == "none"
+        # Re-waking mid-dissolve cancels dissolve and re-shows with spark bloom.
+        assert orb_visibility_action(active, currently_visible=True, is_dissolving=True) == "show"
+
+    assert orb_visibility_action(AssistantState.IDLE, currently_visible=True) == "dissolve"
+    assert (
+        orb_visibility_action(AssistantState.IDLE, currently_visible=True, is_dissolving=True)
+        == "none"
+    )
+
+    # Demo mode: never auto-hides or auto-shows on state transitions.
+    for st in AssistantState:
+        assert orb_visibility_action(st, currently_visible=True, demo=True) == "none"
+        assert orb_visibility_action(st, currently_visible=False, demo=True) == "none"
+
+
+def test_orb_lifecycle_controller_normal_and_demo_modes() -> None:
+    class _FakeOverlay:
+        def __init__(self) -> None:
+            self.visible = False
+            self.is_dissolving = False
+            self.states: list[tuple[AssistantState, bool]] = []
+            self.show_calls = 0
+            self.hide_calls = 0
+            self.dissolve_calls = 0
+
+        def set_state(self, state: AssistantState, *, follow_up: bool = False) -> None:
+            self.states.append((state, follow_up))
+
+        def show_orb(self) -> None:
+            self.show_calls += 1
+            self.is_dissolving = False
+            self.visible = True
+
+        def dissolve_and_hide(self) -> None:
+            self.dissolve_calls += 1
+            self.is_dissolving = True
+
+        def hide_orb(self) -> None:
+            self.hide_calls += 1
+            self.is_dissolving = False
+            self.visible = False
+
+    class _FakeTray:
+        def __init__(self) -> None:
+            self.orb_visible: bool | None = None
+            self.states: list[tuple[AssistantState, bool]] = []
+
+        def set_orb_visible(self, visible: bool) -> None:
+            self.orb_visible = visible
+
+        def set_state(self, state: AssistantState, *, follow_up: bool = False) -> None:
+            self.states.append((state, follow_up))
+
+    class _FakeBridge:
+        def __init__(self, connected: bool = True) -> None:
+            self.is_connected = connected
+            self.commands: list[dict] = []
+
+        def send_command(self, cmd: dict) -> bool:
+            self.commands.append(cmd)
+            return True
+
+    # 1. Normal mode: starts hidden in tray -> auto-shows on wake -> dissolves on IDLE.
+    ov = _FakeOverlay()
+    tray = _FakeTray()
+    bridge = _FakeBridge(connected=True)
+    ctrl = OrbLifecycleController(overlay=ov, tray=tray, bridge=bridge, demo=False)
+    ctrl.start()
+    assert ctrl.orb_visible is False
+    assert ov.show_calls == 0
+    assert tray.orb_visible is False
+
+    # Initial IDLE from service keeps orb hidden.
+    ctrl.on_state(AssistantState.IDLE, False)
+    assert ov.show_calls == 0
+    assert ov.dissolve_calls == 0
+
+    # Wake ("Hey Jarvis") -> automatically shows orb!
+    ctrl.on_state(AssistantState.LISTENING, False)
+    assert ctrl.orb_visible is True
+    assert ov.show_calls == 1
+    assert tray.orb_visible is True
+
+    # Intermediate active states keep orb open without re-showing or dissolving.
+    ctrl.on_state(AssistantState.THINKING, False)
+    ctrl.on_state(AssistantState.SPEAKING, False)
+    ctrl.on_state(AssistantState.LISTENING, True)
+    assert ov.show_calls == 1
+    assert ov.dissolve_calls == 0
+
+    # Return to IDLE (10s silence / stop / cancel / bye) -> starts smooth dissolve.
+    ctrl.on_state(AssistantState.IDLE, False)
+    assert ov.dissolve_calls == 1
+    assert ov.is_dissolving is True
+
+    # Re-wake mid-dissolve -> cancels dissolve and shows orb again!
+    ctrl.on_state(AssistantState.LISTENING, False)
+    assert ov.show_calls == 2
+    assert ov.is_dissolving is False
+
+    # Dissolve finishes -> overlay emits orb_hidden -> controller + tray sync to hidden.
+    ctrl.on_state(AssistantState.IDLE, False)
+    assert ov.dissolve_calls == 2
+    ov.hide_orb()
+    ctrl.on_orb_hidden()
+    assert ctrl.orb_visible is False
+    assert tray.orb_visible is False
+
+    # Esc / close button sends {"cmd": "dismiss"} when connected and hides back to tray.
+    ctrl.on_state(AssistantState.LISTENING, False)
+    ctrl.on_dismiss()
+    assert bridge.commands == [{"cmd": "dismiss"}]
+    assert ctrl.orb_visible is False
+    assert tray.orb_visible is False
+
+    # When disconnected, Esc / close still hides cleanly without sending IPC.
+    bridge.is_connected = False
+    ctrl.show_orb()
+    ctrl.on_dismiss()
+    assert bridge.commands == [{"cmd": "dismiss"}]
+    assert ctrl.orb_visible is False
+
+    # 2. Demo mode: starts visibly open and never auto-dissolves on IDLE.
+    ov_demo = _FakeOverlay()
+    tray_demo = _FakeTray()
+    ctrl_demo = OrbLifecycleController(overlay=ov_demo, tray=tray_demo, demo=True)
+    ctrl_demo.start()
+    assert ctrl_demo.orb_visible is True
+    assert ov_demo.show_calls == 1
+    ctrl_demo.on_state(AssistantState.IDLE, False)
+    assert ov_demo.dissolve_calls == 0
+    assert ctrl_demo.orb_visible is True
 
 
 # ---------------------------------------------------------------------------
@@ -283,3 +439,80 @@ def test_orb_overlay_offscreen_render_and_timer_discipline() -> None:
     overlay.hide_orb()
     assert not overlay.orb_widget.is_animating
     assert not overlay.isVisible()
+
+
+def test_orb_overlay_dissolve_auto_hide_stops_timer_and_supports_rewake() -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+
+    from vela.ui.overlay import OrbOverlay
+
+    app = QApplication.instance() or QApplication([])
+
+    overlay = OrbOverlay()
+    hidden_events: list[bool] = []
+    dismiss_events: list[bool] = []
+    overlay.orb_hidden.connect(lambda: hidden_events.append(True))
+    overlay.dismiss_requested.connect(lambda: dismiss_events.append(True))
+
+    # Starts hidden with 0% CPU (timer inactive).
+    assert not overlay.isVisible()
+    assert not overlay.orb_widget.is_animating
+    assert not overlay.is_dissolving
+
+    # Show on wake -> timer starts.
+    overlay.show_orb()
+    overlay.orb_widget.simulation.set_presence(1.0)
+    app.processEvents()
+    assert overlay.isVisible()
+    assert overlay.orb_widget.is_animating
+    assert not overlay.is_dissolving
+
+    # Begin dissolve on return to IDLE -> presence & opacity smoothly decay.
+    overlay.set_state(AssistantState.IDLE)
+    overlay.dissolve_and_hide(duration_ms=350)
+    assert overlay.is_dissolving
+    assert overlay.orb_widget.simulation.target_presence == 0.0
+
+    # Partial dissolve steps keep overlay visible while reducing presence.
+    assert overlay.step_dissolve(100) is False
+    assert overlay.isVisible()
+    assert overlay.is_dissolving
+    assert 0.0 < overlay.orb_widget.simulation.presence < 1.0
+
+    # Re-waking mid-dissolve cancels dissolve and restores full opacity + animation!
+    overlay.set_state(AssistantState.LISTENING)
+    overlay.show_orb()
+    assert not overlay.is_dissolving
+    assert not overlay._dissolve_timer.isActive()
+    assert overlay.isVisible()
+    assert overlay.orb_widget.is_animating
+    assert overlay.windowOpacity() == pytest.approx(1.0)
+
+    # Full dissolve to IDLE hides overlay, stops both timers (0% CPU), and emits orb_hidden.
+    overlay.orb_widget.simulation.set_presence(1.0)
+    overlay.set_state(AssistantState.IDLE)
+    overlay.dissolve_and_hide(duration_ms=350)
+    finished = False
+    for _ in range(12):
+        if overlay.step_dissolve(33):
+            finished = True
+            break
+    app.processEvents()
+    assert finished is True
+    assert not overlay.is_dissolving
+    assert not overlay.isVisible()
+    assert not overlay.orb_widget.is_animating
+    assert not overlay._dissolve_timer.isActive()
+    assert overlay.orb_widget.simulation.presence == pytest.approx(0.0)
+    assert len(hidden_events) >= 1
+
+    # Esc / close dismiss emits dismiss_requested and hides back to tray with 0% CPU.
+    overlay.show_orb()
+    assert overlay.isVisible() and overlay.orb_widget.is_animating
+    overlay._on_dismiss_clicked()
+    app.processEvents()
+    assert len(dismiss_events) == 1
+    assert not overlay.isVisible()
+    assert not overlay.orb_widget.is_animating

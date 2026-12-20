@@ -325,7 +325,8 @@ def test_utterance_collector_default_threshold_captures_quiet_speech():
 def test_voice_service_vad_config_and_live_vad_prob():
     cfg = load_config()
     assert cfg["vad"]["speech_threshold"] == pytest.approx(0.30)
-    assert cfg["vad"]["follow_up_s"] == pytest.approx(6.0)
+    assert cfg["vad"]["no_speech_timeout_s"] == pytest.approx(10.0)
+    assert cfg["vad"]["follow_up_s"] == pytest.approx(10.0)
 
     plat = FakePlatform()
     wake = FakeWake([0.40])

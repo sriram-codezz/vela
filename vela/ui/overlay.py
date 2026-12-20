@@ -18,6 +18,8 @@ from vela.ui.theme import (
     TEXT_SECONDARY,
 )
 
+DISSOLVE_DURATION_MS = 350
+
 
 def status_label_for_state(state: AssistantState, *, follow_up: bool = False) -> str:
     """Return the canonical uppercase status pill text for an assistant state."""
@@ -34,8 +36,34 @@ def status_label_for_state(state: AssistantState, *, follow_up: bool = False) ->
     return "IDLE"
 
 
+def orb_visibility_action(
+    state: AssistantState,
+    *,
+    currently_visible: bool,
+    is_dissolving: bool = False,
+    demo: bool = False,
+) -> str:
+    """Return the orb visibility transition ('show', 'dissolve', or 'none') for a state update.
+
+    Pure Python (zero Qt dependency) so lifecycle rules are testable in headless CI:
+    - In ``--demo`` mode, visibility stays user-controlled (``"none"``).
+    - Any active state (``LISTENING``, ``THINKING``, ``CONFIRMING``, ``SPEAKING``) shows
+      the orb if hidden or mid-dissolve.
+    - Returning to ``IDLE`` while visible triggers a smooth dissolve back to the tray.
+    """
+    if demo:
+        return "none"
+    if state != AssistantState.IDLE:
+        if not currently_visible or is_dissolving:
+            return "show"
+        return "none"
+    if currently_visible and not is_dissolving:
+        return "dissolve"
+    return "none"
+
+
 try:
-    from PySide6.QtCore import QPoint, QRectF, Qt, Signal
+    from PySide6.QtCore import QPoint, QRectF, Qt, QTimer, Signal
     from PySide6.QtGui import (
         QColor,
         QContextMenuEvent,
@@ -71,6 +99,7 @@ if _HAS_QT:
 
         settings_requested = Signal()
         dismiss_requested = Signal()
+        orb_hidden = Signal()
 
         CARD_WIDTH = 312
         CARD_MIN_HEIGHT = 352
@@ -86,6 +115,12 @@ if _HAS_QT:
             self._has_user_moved: bool = False
             self._is_error: bool = False
             self._positioned_once: bool = False
+            self._dissolving: bool = False
+            self._dissolve_elapsed_ms: int = 0
+            self._dissolve_duration_ms: int = DISSOLVE_DURATION_MS
+            self._dissolve_timer = QTimer(self)
+            self._dissolve_timer.setInterval(33)
+            self._dissolve_timer.timeout.connect(self._on_dissolve_tick)
 
             self.setWindowFlags(
                 Qt.WindowType.FramelessWindowHint
@@ -109,6 +144,10 @@ if _HAS_QT:
         @property
         def current_state(self) -> AssistantState:
             return self._state
+
+        @property
+        def is_dissolving(self) -> bool:
+            return self._dissolving
 
         def _build_ui(self) -> None:
             root = QVBoxLayout(self)
@@ -218,7 +257,15 @@ if _HAS_QT:
 
         def _on_dismiss_clicked(self) -> None:
             self.dismiss_requested.emit()
-            self.hide_orb()
+            if self.isVisible() or self._dissolving:
+                self.hide_orb()
+
+        def _cancel_dissolve(self) -> None:
+            if self._dissolve_timer.isActive():
+                self._dissolve_timer.stop()
+            self._dissolving = False
+            self._dissolve_elapsed_ms = 0
+            self.setWindowOpacity(1.0)
 
         def _apply_state_chrome(self) -> None:
             label = status_label_for_state(self._state, follow_up=self._follow_up)
@@ -352,17 +399,54 @@ if _HAS_QT:
             self._apply_state_chrome()
 
         def show_orb(self) -> None:
-            was_hidden = not self.isVisible()
+            was_hidden = (not self.isVisible()) or self._dissolving
+            self._cancel_dissolve()
             if not self._positioned_once and not self._has_user_moved:
                 self._position_bottom_right()
             self._orb.start_animation(entrance=was_hidden)
             self.show()
             self.raise_()
 
+        def dissolve_and_hide(self, duration_ms: int = DISSOLVE_DURATION_MS) -> None:
+            """Smoothly dissolve presence (1.0 -> 0.0) over ~350 ms, then hide to tray."""
+            if not self.isVisible():
+                self.hide_orb()
+                return
+            self._dissolving = True
+            self._dissolve_elapsed_ms = 0
+            self._dissolve_duration_ms = max(1, int(duration_ms))
+            if not self._orb.is_animating:
+                self._orb.start_animation(entrance=False)
+            self._orb.simulation.begin_exit()
+            if not self._dissolve_timer.isActive():
+                self._dissolve_timer.start()
+
+        def step_dissolve(self, dt_ms: int = 33) -> bool:
+            """Advance an active dissolve by `dt_ms` ms; returns True once hidden."""
+            if not self._dissolving:
+                return not self.isVisible()
+            self._dissolve_elapsed_ms += max(1, int(dt_ms))
+            remaining = max(0.0, 1.0 - (self._dissolve_elapsed_ms / self._dissolve_duration_ms))
+            sim = self._orb.simulation
+            if sim.presence > remaining:
+                sim.presence = remaining
+            sim.target_presence = 0.0
+            self.setWindowOpacity(remaining)
+            self._orb.update()
+            if self._dissolve_elapsed_ms >= self._dissolve_duration_ms:
+                self.hide_orb()
+                return True
+            return False
+
+        def _on_dissolve_tick(self) -> None:
+            self.step_dissolve(self._dissolve_timer.interval())
+
         def hide_orb(self) -> None:
+            self._cancel_dissolve()
             self._orb.stop_animation()
             self._orb.simulation.set_presence(0.0)
             self.hide()
+            self.orb_hidden.emit()
 
         # --- Painting & interaction ---
 
@@ -452,6 +536,10 @@ if _HAS_QT:
                 event.accept()
                 return
             super().keyPressEvent(event)
+
+        def closeEvent(self, event) -> None:  # type: ignore[override]
+            event.ignore()
+            self._on_dismiss_clicked()
 
         def contextMenuEvent(self, event: QContextMenuEvent) -> None:  # type: ignore[override]
             menu = QMenu(self)
