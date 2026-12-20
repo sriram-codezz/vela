@@ -16,3 +16,4 @@ One line per merged PR: `date | machine | PR | what changed`.
 - 2026-12-20 | linux | #20 | Phase 2 voice loop: pure-ONNX wake word & Silero VAD, parallel dual-STT, Piper English TTS, 5-state VoiceService, local IPC, `vela run` & `vela speak`.
 - 2026-12-20 | linux | #24 | Fix live mic streaming HPF (VAD silence), non-16 kHz device resampling (`--device 1/2`), and live mic/wake meter in `vela run`.
 - 2026-12-20 | linux | Phase 3 | Live voice-loop VAD/playback fixes (0.30 threshold, live listening meter), WeSpeaker ONNX owner voiceprint + `vela enroll`, SafetyGate, English/Tanglish skills + dual-STT command router wired end-to-end into `VoiceService` and `vela run` (`--echo` fallback).
+- 2026-12-20 | linux | Phase 3 UX | Continuous follow-up listening window (`[vad] follow_up_s = 6.0`, `--follow-up`, quiet post-reply follow-up in `VoiceService`, post-TTS `mic.drain()`, `[follow-up]` live meter).

@@ -8,6 +8,7 @@ broadcasts — with zero audio or transcripts written to disk.
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable
 from typing import Any
@@ -33,6 +34,55 @@ UtteranceHandler = Callable[[TranscriptPair], str]
 _NO_VOICEPRINT_REPLY = (
     "No owner voiceprint is enrolled. Run vela enroll before running risky commands."
 )
+
+_FOLLOW_UP_DISMISS_PHRASES = frozenset(
+    {
+        "stop",
+        "stop it",
+        "stop listening",
+        "cancel",
+        "cancel it",
+        "cancel that",
+        "never mind",
+        "nevermind",
+        "forget it",
+        "abort",
+        "that's all",
+        "thats all",
+        "that is all",
+        "go to sleep",
+        "bye",
+        "bye bye",
+        "goodbye",
+        "thank you",
+        "thanks",
+        "thank you vela",
+        "thanks vela",
+        "no thanks",
+        "no thank you",
+        "nothing else",
+        "all done",
+        "done",
+        "niruthu",
+        "vendam",
+        "venda",
+        "venam",
+        "நிறுத்து",
+        "வேண்டாம்",
+        "வேணாம்",
+        "கேன்சல்",
+    }
+)
+_DISMISS_CLEAN_RE = re.compile(r"[^\w\s'\u0b80-\u0bff]")
+
+
+def _is_dismiss_utterance(pair: TranscriptPair) -> bool:
+    """Return True if either transcript is a standalone stop/cancel/bye/thanks phrase."""
+    for text in (pair.en, pair.ta):
+        cleaned = " ".join(_DISMISS_CLEAN_RE.sub(" ", text.casefold()).split())
+        if cleaned and cleaned in _FOLLOW_UP_DISMISS_PHRASES:
+            return True
+    return False
 
 
 def echo_handler(pair: TranscriptPair) -> str:
@@ -107,6 +157,7 @@ class VoiceService:
         self.wake_threshold = float(wake_cfg.get("threshold", 0.35))
         self.pause_media = bool(audio_cfg.get("pause_media_while_listening", True))
         self.unload_after_idle_s = float(speech_cfg.get("unload_after_idle_s", 180))
+        self.follow_up_s = max(0.0, float(vad_cfg.get("follow_up_s", 0.0)))
         self._collector = UtteranceCollector(
             vad,
             speech_threshold=float(vad_cfg.get("speech_threshold", 0.30)),
@@ -116,6 +167,7 @@ class VoiceService:
         )
 
         self.state = AssistantState.IDLE
+        self.in_follow_up: bool = False
         self.last_wake_score = 0.0
         self.last_vad_prob = 0.0
         self._paused_players: list[str] = []
@@ -180,6 +232,7 @@ class VoiceService:
         else:
             self._paused_players = []
         self._stt.preload_async()
+        self.in_follow_up = False
         self._collector.reset()
         self.last_vad_prob = 0.0
         self._set_state(AssistantState.LISTENING)
@@ -189,6 +242,14 @@ class VoiceService:
             self._emit("error", message=f"Wake chime playback failed: {exc}")
         return True
 
+    def _enter_follow_up(self) -> None:
+        """Stay in LISTENING for a quiet follow-up window without replaying the wake chime."""
+        self.in_follow_up = True
+        self._collector.reset(no_speech_timeout_s=self.follow_up_s)
+        self.last_vad_prob = 0.0
+        self._last_activity = self._clock()
+        self._set_state(AssistantState.LISTENING, follow_up=True)
+
     def _finish_turn(self) -> None:
         try:
             if self._safety is not None:
@@ -197,6 +258,7 @@ class VoiceService:
                 self._platform.resume_media(self._paused_players)
                 self._paused_players = []
         finally:
+            self.in_follow_up = False
             self._platform.set_self_priority(Priority.BACKGROUND)
             self._wake.reset()
             self.last_vad_prob = 0.0
@@ -259,20 +321,29 @@ class VoiceService:
         return reply
 
     def process_audio(self, audio: np.ndarray | None) -> str | None:
-        """Run THINKING -> (CONFIRMING | SPEAKING -> IDLE) for a captured utterance."""
+        """Run THINKING -> (CONFIRMING | SPEAKING -> (LISTENING follow-up | IDLE)) for a turn."""
         if self.state == AssistantState.CONFIRMING and self._safety is not None:
             return self._process_confirmation(audio)
 
         reply: str | None = None
-        entering_confirming = False
+        was_follow_up = self.in_follow_up
+        self.in_follow_up = False
+        stay_active = False
         try:
             if audio is None or audio.size == 0:
-                self._emit("transcript", ta="", en="", empty=True)
+                if was_follow_up:
+                    self._emit("transcript", ta="", en="", empty=True, follow_up=True)
+                else:
+                    self._emit("transcript", ta="", en="", empty=True)
                 return None
 
             self._set_state(AssistantState.THINKING)
             pair = self._stt.transcribe(audio, 16000)
             self._emit("transcript", ta=pair.ta, en=pair.en, latency_s=round(pair.latency_s, 3))
+
+            has_transcript = bool(pair.en.strip() or pair.ta.strip())
+            dismissed = False
+            entering_confirming = False
 
             if self._router is not None and self._safety is not None:
                 route = self._router.route(pair)
@@ -282,38 +353,60 @@ class VoiceService:
                     risk=route.risk.value,
                     matched=route.matched,
                 )
-                outcome = self._safety.evaluate(route)
-                if outcome.needs_confirmation:
-                    if self._owner_voiceprint is None or self._speaker is None:
-                        self._safety.cancel_pending()
-                        reply = _NO_VOICEPRINT_REPLY
-                        self._speak(reply)
+                if not route.matched and _is_dismiss_utterance(pair):
+                    dismissed = True
+                    reply = "Okay."
+                    self._speak(reply)
+                else:
+                    outcome = self._safety.evaluate(route)
+                    if outcome.needs_confirmation:
+                        if self._owner_voiceprint is None or self._speaker is None:
+                            self._safety.cancel_pending()
+                            reply = _NO_VOICEPRINT_REPLY
+                            self._speak(reply)
+                            dismissed = True
+                        else:
+                            reply = outcome.reply
+                            entering_confirming = True
+                            self._set_state(
+                                AssistantState.CONFIRMING,
+                                intent=route.intent,
+                                description=route.description,
+                                prompt=reply,
+                            )
+                            self._speak(reply, set_speaking_state=False)
+                            self._collector.reset()
+                            self.last_vad_prob = 0.0
+                            self._last_activity = self._clock()
                     else:
                         reply = outcome.reply
-                        entering_confirming = True
-                        self._set_state(
-                            AssistantState.CONFIRMING,
-                            intent=route.intent,
-                            description=route.description,
-                            prompt=reply,
-                        )
-                        self._speak(reply, set_speaking_state=False)
-                        self._collector.reset()
-                        self.last_vad_prob = 0.0
-                        self._last_activity = self._clock()
-                else:
-                    reply = outcome.reply
-                    self._speak(reply)
+                        self._speak(reply)
+                        if route.intent in ("control.cancel", "system.power") or outcome.blocked:
+                            dismissed = True
             else:
                 reply = self._handler(pair)
                 self._speak(reply)
+                if _is_dismiss_utterance(pair):
+                    dismissed = True
+
+            if entering_confirming:
+                stay_active = True
+            elif (
+                self.follow_up_s > 0.0
+                and has_transcript
+                and bool(reply)
+                and not dismissed
+                and not self._platform.is_screen_locked()
+            ):
+                self._enter_follow_up()
+                stay_active = True
         except Exception as exc:  # noqa: BLE001
             if self._safety is not None:
                 self._safety.cancel_pending()
-            entering_confirming = False
+            stay_active = False
             self._emit("error", message=str(exc))
         finally:
-            if not entering_confirming:
+            if not stay_active:
                 self._finish_turn()
         return reply
 

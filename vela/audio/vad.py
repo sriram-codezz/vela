@@ -66,10 +66,12 @@ class UtteranceCollector:
         self._vad = vad
         self.speech_threshold = float(speech_threshold)
         frame_ms = (VAD_FRAME_SAMPLES * 1000.0) / SAMPLE_RATE
+        self._frame_ms = frame_ms
         self._frame_s = VAD_FRAME_SAMPLES / SAMPLE_RATE
         self._end_frames = max(1, round(end_of_speech_ms / frame_ms))
         self._max_frames = max(1, round((max_command_s * 1000.0) / frame_ms))
-        self._no_speech_frames = max(1, round((no_speech_timeout_s * 1000.0) / frame_ms))
+        self._default_no_speech_frames = max(1, round((no_speech_timeout_s * 1000.0) / frame_ms))
+        self._no_speech_frames = self._default_no_speech_frames
         self._pre_roll: deque[np.ndarray] = deque(maxlen=max(1, round(pre_roll_ms / frame_ms)))
         self._chunks: list[np.ndarray] = []
         self._speaking = False
@@ -79,7 +81,7 @@ class UtteranceCollector:
         self._done = False
         self._timed_out_empty = False
 
-    def reset(self) -> None:
+    def reset(self, no_speech_timeout_s: float | None = None) -> None:
         self._vad.reset()
         self._pre_roll.clear()
         self._chunks.clear()
@@ -89,6 +91,10 @@ class UtteranceCollector:
         self._last_prob = 0.0
         self._done = False
         self._timed_out_empty = False
+        if no_speech_timeout_s is None:
+            self._no_speech_frames = self._default_no_speech_frames
+        else:
+            self._no_speech_frames = max(1, round((no_speech_timeout_s * 1000.0) / self._frame_ms))
 
     @property
     def done(self) -> bool:

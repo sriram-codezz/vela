@@ -141,6 +141,29 @@ def test_utterance_collector_returns_none_on_no_speech_timeout():
     assert col.get_audio() is None
 
 
+def test_utterance_collector_reset_overrides_and_restores_no_speech_timeout():
+    # 0.16s = 5 frames default; 0.32s = 10 frames override.
+    vad = FakeVad([0.05] * 40)
+    col = UtteranceCollector(vad, end_of_speech_ms=128, no_speech_timeout_s=0.16)
+    assert col.no_speech_remaining_s == pytest.approx(5 * (VAD_FRAME_SAMPLES / 16000.0))
+
+    col.reset(no_speech_timeout_s=0.32)
+    assert col.no_speech_remaining_s == pytest.approx(10 * (VAD_FRAME_SAMPLES / 16000.0))
+    for _ in range(9):
+        assert not col.feed_frame(_frame())
+    assert col.feed_frame(_frame())
+    assert col.done
+    assert col.get_audio() is None
+
+    # Default reset restores original 0.16s (5 frames).
+    col.reset()
+    assert col.no_speech_remaining_s == pytest.approx(5 * (VAD_FRAME_SAMPLES / 16000.0))
+    for _ in range(4):
+        assert not col.feed_frame(_frame())
+    assert col.feed_frame(_frame())
+    assert col.done
+
+
 def test_ipc_auth_broadcast_and_command(tmp_path: Path):
     conn_file = tmp_path / "service.json"
     srv = IpcServer(conn_file, on_command=lambda msg: {"type": "pong", "echo": msg.get("cmd")})
@@ -302,6 +325,7 @@ def test_utterance_collector_default_threshold_captures_quiet_speech():
 def test_voice_service_vad_config_and_live_vad_prob():
     cfg = load_config()
     assert cfg["vad"]["speech_threshold"] == pytest.approx(0.30)
+    assert cfg["vad"]["follow_up_s"] == pytest.approx(6.0)
 
     plat = FakePlatform()
     wake = FakeWake([0.40])
@@ -478,6 +502,11 @@ def test_format_listening_meter():
     assert "[listening]" in speaking
     assert "vad=0.41/0.30" in speaking
     assert "SPEECH (end in 0.6s)" in speaking
+
+    follow_up = _format_listening_meter(0.01, 0.03, 0.30, False, 5.2, label="follow-up")
+    assert "[follow-up]" in follow_up
+    assert "vad=0.03/0.30" in follow_up
+    assert "waiting (5.2s)" in follow_up
 
 
 @pytest.mark.live

@@ -669,8 +669,460 @@ def test_cli_run_defaults_to_phase3_and_supports_echo_flag(monkeypatch: pytest.M
 
     assert cli_mod.main(["run"]) == 0
     assert captured[-1]["echo"] is False
+    assert captured[-1]["follow_up"] is None
 
-    assert cli_mod.main(["run", "--echo", "--no-wake", "--vad-threshold", "0.28"]) == 0
+    assert (
+        cli_mod.main(
+            ["run", "--echo", "--no-wake", "--vad-threshold", "0.28", "--follow-up", "4.5"]
+        )
+        == 0
+    )
     assert captured[-1]["echo"] is True
     assert captured[-1]["no_wake"] is True
     assert captured[-1]["vad_threshold"] == pytest.approx(0.28)
+    assert captured[-1]["follow_up"] == pytest.approx(4.5)
+
+    assert cli_mod.main(["run", "--follow-up", "0"]) == 0
+    assert captured[-1]["follow_up"] == pytest.approx(0.0)
+
+
+def test_follow_up_chains_two_commands_after_single_wake():
+    plat = FakePlatform()
+    # Only ONE wake word trigger for two chained commands!
+    wake = FakeWake([0.88])
+    vad = FakeVad(
+        [
+            0.8,
+            0.8,
+            0.05,
+            0.05,
+            0.05,
+            0.05,  # Turn 1: "Open Firefox"
+            0.8,
+            0.8,
+            0.05,
+            0.05,
+            0.05,
+            0.05,  # Turn 2 (in follow-up): "Turn volume up"
+        ]
+    )
+    stt = SequenceStt(
+        [
+            TranscriptPair(ta="", en="Open Firefox", latency_s=0.2),
+            TranscriptPair(ta="", en="Turn volume up", latency_s=0.2),
+        ]
+    )
+    tts = FakeTts()
+    played: list[tuple[int, int]] = []
+    events: list[ServiceEvent] = []
+    cfg = _base_config()
+    cfg["vad"]["follow_up_s"] = 0.32  # 10 frames (distinct from 0.16s / 5 frames normal timeout)
+
+    svc = VoiceService(
+        platform=plat,
+        wake=wake,
+        vad=vad,
+        stt=stt,
+        tts=tts,
+        play_audio=lambda wav, sr: played.append((len(wav), sr)),
+        router=CommandRouter(plat),
+        safety=SafetyGate(plat),
+        speaker=FakeSpeaker(),
+        owner_voiceprint=_owner_vp(),
+        config=cfg,
+        on_event=events.append,
+    )
+
+    # Wake once -> LISTENING (normal, not follow-up) + 1 wake beep.
+    assert svc.feed_frame(_frame()) is None
+    assert svc.state == AssistantState.LISTENING
+    assert not svc.in_follow_up
+    assert len(played) == 1
+
+    # Turn 1 completes -> stays in LISTENING with in_follow_up=True, NO second wake beep.
+    reply1 = _feed_until_reply(svc, amp=0.25)
+    assert reply1 is not None
+    assert "firefox" in reply1.lower()
+    assert ("open_app", ("firefox",)) in plat.calls
+    assert svc.state == AssistantState.LISTENING
+    assert svc.in_follow_up is True
+    assert svc.listening_countdown_s == pytest.approx(10 * (VAD_FRAME_SAMPLES / 16000.0))
+    assert len(played) == 2  # 1 wake beep + 1 TTS reply (no second chime)
+    assert not any(name == "resume_media" for name, _ in plat.calls)
+
+    # Turn 2 executes immediately without a second wake word!
+    reply2 = _feed_until_reply(svc, amp=0.25)
+    assert reply2 is not None
+    assert any(name == "set_volume" for name, _ in plat.calls)
+    assert wake.calls == 1
+    assert svc.state == AssistantState.LISTENING
+    assert svc.in_follow_up is True
+    assert len(played) == 3  # 1 wake beep + 2 TTS replies
+    assert tts.spoken == [reply1, reply2]
+
+    follow_up_events = [
+        e for e in events if e.type == "state" and e.payload.get("follow_up") is True
+    ]
+    assert len(follow_up_events) == 2
+    assert all(e.state == AssistantState.LISTENING for e in follow_up_events)
+
+
+def test_follow_up_silence_quietly_returns_to_idle_and_resumes_media():
+    plat = FakePlatform()
+    wake = FakeWake([0.85])
+    # Turn 1: 2 speech + 4 silence. Follow-up: 10 frames (0.32s) of silence.
+    vad = FakeVad([0.8, 0.8, 0.05, 0.05, 0.05, 0.05] + [0.02] * 10)
+    stt = SequenceStt([TranscriptPair(ta="", en="Open Firefox", latency_s=0.2)])
+    tts = FakeTts()
+    cfg = _base_config()
+    cfg["vad"]["follow_up_s"] = 0.32  # 10 frames
+
+    svc = VoiceService(
+        platform=plat,
+        wake=wake,
+        vad=vad,
+        stt=stt,
+        tts=tts,
+        play_audio=lambda _w, _s: None,
+        router=CommandRouter(plat),
+        safety=SafetyGate(plat),
+        speaker=FakeSpeaker(),
+        owner_voiceprint=_owner_vp(),
+        config=cfg,
+    )
+
+    svc.feed_frame(_frame())
+    reply1 = _feed_until_reply(svc, amp=0.25)
+    assert reply1 is not None
+    assert svc.state == AssistantState.LISTENING
+    assert svc.in_follow_up is True
+
+    # 9 silence frames -> still waiting in follow-up.
+    for _ in range(9):
+        assert svc.feed_frame(_frame(0.0)) is None
+        assert svc.state == AssistantState.LISTENING
+        assert svc.in_follow_up is True
+
+    # 10th silence frame hits follow_up_s timeout -> quietly returns to IDLE.
+    assert svc.feed_frame(_frame(0.0)) is None
+    assert svc.state == AssistantState.IDLE
+    assert svc.in_follow_up is False
+    assert tts.spoken == [reply1]  # quiet exit: no extra TTS spoken
+    assert ("resume_media", (("spotify",),)) in plat.calls
+    assert plat.calls[-1] == ("set_self_priority", (Priority.BACKGROUND,))
+
+
+@pytest.mark.parametrize(
+    "dismiss_phrase",
+    ["stop", "cancel", "that's all", "bye", "thank you"],
+)
+def test_follow_up_dismiss_phrases_immediately_return_to_idle(dismiss_phrase: str):
+    plat = FakePlatform()
+    wake = FakeWake([0.85])
+    vad = FakeVad(
+        [
+            0.8,
+            0.8,
+            0.05,
+            0.05,
+            0.05,
+            0.05,  # Turn 1: real command
+            0.8,
+            0.8,
+            0.05,
+            0.05,
+            0.05,
+            0.05,  # Turn 2: dismiss phrase during follow-up
+        ]
+    )
+    stt = SequenceStt(
+        [
+            TranscriptPair(ta="", en="Open Firefox"),
+            TranscriptPair(ta="", en=dismiss_phrase),
+        ]
+    )
+    tts = FakeTts()
+    cfg = _base_config()
+    cfg["vad"]["follow_up_s"] = 6.0
+
+    svc = VoiceService(
+        platform=plat,
+        wake=wake,
+        vad=vad,
+        stt=stt,
+        tts=tts,
+        play_audio=lambda _w, _s: None,
+        router=CommandRouter(plat),
+        safety=SafetyGate(plat),
+        speaker=FakeSpeaker(),
+        owner_voiceprint=_owner_vp(),
+        config=cfg,
+    )
+
+    svc.feed_frame(_frame())
+    reply1 = _feed_until_reply(svc, amp=0.25)
+    assert reply1 is not None
+    assert svc.state == AssistantState.LISTENING
+    assert svc.in_follow_up is True
+
+    reply2 = _feed_until_reply(svc, amp=0.25)
+    assert reply2 is not None
+    assert svc.state == AssistantState.IDLE
+    assert svc.in_follow_up is False
+    assert ("resume_media", (("spotify",),)) in plat.calls
+    assert plat.calls[-1] == ("set_self_priority", (Priority.BACKGROUND,))
+
+
+def test_follow_up_zero_returns_straight_to_idle_after_one_turn():
+    plat = FakePlatform()
+    wake = FakeWake([0.85])
+    vad = FakeVad([0.8, 0.8, 0.05, 0.05, 0.05, 0.05])
+    stt = SequenceStt([TranscriptPair(ta="", en="Open Firefox")])
+    tts = FakeTts()
+    events: list[ServiceEvent] = []
+    cfg = _base_config()
+    cfg["vad"]["follow_up_s"] = 0.0
+
+    svc = VoiceService(
+        platform=plat,
+        wake=wake,
+        vad=vad,
+        stt=stt,
+        tts=tts,
+        play_audio=lambda _w, _s: None,
+        router=CommandRouter(plat),
+        safety=SafetyGate(plat),
+        speaker=FakeSpeaker(),
+        owner_voiceprint=_owner_vp(),
+        config=cfg,
+        on_event=events.append,
+    )
+
+    svc.feed_frame(_frame())
+    reply = _feed_until_reply(svc, amp=0.25)
+    assert reply is not None
+    assert svc.state == AssistantState.IDLE
+    assert svc.in_follow_up is False
+    assert not any(e.payload.get("follow_up") for e in events)
+    assert ("resume_media", (("spotify",),)) in plat.calls
+    assert plat.calls[-1] == ("set_self_priority", (Priority.BACKGROUND,))
+
+
+def test_follow_up_cleans_up_on_exception_and_does_not_follow_confirmation():
+    # 1. Exception during follow-up turn must clean up via _finish_turn() -> IDLE.
+    plat = FakePlatform()
+    events: list[ServiceEvent] = []
+
+    class BoomOnSecondStt(SequenceStt):
+        def transcribe(self, audio: np.ndarray, sample_rate: int = 16000) -> TranscriptPair:
+            if self.calls >= 1:
+                raise RuntimeError("stt boom")
+            return super().transcribe(audio, sample_rate)
+
+    cfg = _base_config()
+    cfg["vad"]["follow_up_s"] = 6.0
+    svc = VoiceService(
+        platform=plat,
+        wake=FakeWake([0.85]),
+        vad=FakeVad([0.8, 0.8, 0.05, 0.05, 0.05, 0.05, 0.8, 0.8, 0.05, 0.05, 0.05, 0.05]),
+        stt=BoomOnSecondStt([TranscriptPair(ta="", en="Open Firefox")]),
+        tts=FakeTts(),
+        play_audio=lambda _w, _s: None,
+        router=CommandRouter(plat),
+        safety=SafetyGate(plat),
+        speaker=FakeSpeaker(),
+        owner_voiceprint=_owner_vp(),
+        config=cfg,
+        on_event=events.append,
+    )
+
+    svc.feed_frame(_frame())
+    assert _feed_until_reply(svc, amp=0.25) is not None
+    assert svc.in_follow_up is True
+
+    # Second turn raises inside STT -> recovers cleanly to IDLE.
+    for _ in range(6):
+        svc.feed_frame(_frame(0.25))
+    assert svc.state == AssistantState.IDLE
+    assert svc.in_follow_up is False
+    assert any(e.type == "error" and "stt boom" in e.payload.get("message", "") for e in events)
+    assert ("resume_media", (("spotify",),)) in plat.calls
+    assert plat.calls[-1] == ("set_self_priority", (Priority.BACKGROUND,))
+
+    # 2. Confirmation turn always finishes to IDLE even when follow_up_s > 0.
+    plat2 = FakePlatform()
+    svc2 = VoiceService(
+        platform=plat2,
+        wake=FakeWake([0.90]),
+        vad=FakeVad([0.8, 0.8, 0.05, 0.05, 0.05, 0.05, 0.8, 0.8, 0.05, 0.05, 0.05, 0.05]),
+        stt=SequenceStt(
+            [
+                TranscriptPair(ta="", en="Restart the computer"),
+                TranscriptPair(ta="", en="no"),
+            ]
+        ),
+        tts=FakeTts(),
+        play_audio=lambda _w, _s: None,
+        router=CommandRouter(plat2),
+        safety=SafetyGate(plat2),
+        speaker=FakeSpeaker(owner_amplitude=0.25),
+        owner_voiceprint=_owner_vp(),
+        config=cfg,
+    )
+    svc2.feed_frame(_frame())
+    assert _feed_until_reply(svc2, amp=0.25) is not None
+    assert svc2.state == AssistantState.CONFIRMING
+    assert svc2.in_follow_up is False
+    assert _feed_until_reply(svc2, amp=0.25) is not None
+    assert svc2.state == AssistantState.IDLE
+    assert svc2.in_follow_up is False
+
+
+def test_follow_up_tamil_command_with_english_thank_you_is_not_dismissed():
+    plat = FakePlatform()
+    wake = FakeWake([0.85])
+    vad = FakeVad([0.8, 0.8, 0.05, 0.05, 0.05, 0.05, 0.8, 0.8, 0.05, 0.05, 0.05, 0.05])
+    stt = SequenceStt(
+        [
+            TranscriptPair(ta="", en="Open Firefox"),
+            TranscriptPair(ta="குரோம் ஓபன் பண்ணு", en="thank you"),
+        ]
+    )
+    cfg = _base_config()
+    cfg["vad"]["follow_up_s"] = 6.0
+
+    svc = VoiceService(
+        platform=plat,
+        wake=wake,
+        vad=vad,
+        stt=stt,
+        tts=FakeTts(),
+        play_audio=lambda _w, _s: None,
+        router=CommandRouter(plat),
+        safety=SafetyGate(plat),
+        speaker=FakeSpeaker(),
+        owner_voiceprint=_owner_vp(),
+        config=cfg,
+    )
+
+    svc.feed_frame(_frame())
+    assert _feed_until_reply(svc, amp=0.25) is not None
+    assert svc.in_follow_up is True
+
+    reply2 = _feed_until_reply(svc, amp=0.25)
+    assert reply2 is not None
+    assert ("open_app", ("chrome",)) in plat.calls
+    assert svc.state == AssistantState.LISTENING
+    assert svc.in_follow_up is True
+
+
+def test_cmd_run_drains_mic_on_wake_and_each_follow_up_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+):
+    from vela import config as config_mod
+    from vela import platform as platform_mod
+    from vela.audio import capture as capture_mod
+    from vela.audio import playback as playback_mod
+    from vela.audio import vad as vad_mod
+    from vela.audio import wake as wake_mod
+    from vela.service import ipc as ipc_mod
+    from vela.speech import speaker as speaker_mod
+    from vela.speech import stt as stt_mod
+    from vela.speech import tts as tts_mod
+
+    plat = FakePlatform()
+    # 1 wake frame + 6 frames (Turn 1) + 6 frames (Turn 2) + 1 follow-up frame, then Ctrl+C.
+    wake_inst = FakeWake([0.90])
+    vad_inst = FakeVad(
+        [
+            0.8,
+            0.8,
+            0.05,
+            0.05,
+            0.05,
+            0.05,
+            0.8,
+            0.8,
+            0.05,
+            0.05,
+            0.05,
+            0.05,
+            0.02,
+        ]
+    )
+    stt_inst = SequenceStt(
+        [
+            TranscriptPair(ta="", en="Open Firefox"),
+            TranscriptPair(ta="", en="Turn volume up"),
+        ]
+    )
+    tts_inst = FakeTts()
+
+    class _FakeIpc:
+        def __init__(self, _path: Path) -> None:
+            pass
+
+        def start(self) -> int:
+            return 45678
+
+        def broadcast(self, _ev: ServiceEvent) -> None:
+            return None
+
+        def stop(self) -> None:
+            return None
+
+    class _FakeMic:
+        def __init__(self, device=None) -> None:  # noqa: ARG002
+            self.drain_calls: list[int] = []
+            self.frames_read = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc) -> None:
+            return None
+
+        def drain(self) -> None:
+            self.drain_calls.append(self.frames_read)
+
+        def read_frame(self, timeout: float = 0.25) -> np.ndarray:  # noqa: ARG002
+            if self.frames_read >= 14:
+                raise KeyboardInterrupt
+            self.frames_read += 1
+            return _frame(0.1)
+
+    mic_holder: list[_FakeMic] = []
+
+    def _make_mic(device=None) -> _FakeMic:
+        m = _FakeMic(device=device)
+        mic_holder.append(m)
+        return m
+
+    cfg = _base_config()
+    cfg["audio"] = {"input_device": "", "output_device": "", "pause_media_while_listening": True}
+    cfg["speech"]["tts_voice"] = "en_US-lessac-medium"
+    cfg["vad"]["follow_up_s"] = 6.0
+
+    monkeypatch.setattr(config_mod, "load_config", lambda: cfg)
+    monkeypatch.setattr(config_mod, "user_config_dir", lambda: tmp_path)
+    monkeypatch.setattr(platform_mod, "get_platform", lambda: plat)
+    monkeypatch.setattr(capture_mod, "MicStream", _make_mic)
+    monkeypatch.setattr(playback_mod, "play_audio", lambda *_a, **_kw: None)
+    monkeypatch.setattr(wake_mod, "OnnxWakeWordDetector", lambda *_a, **_kw: wake_inst)
+    monkeypatch.setattr(vad_mod, "SileroVad", lambda *_a, **_kw: vad_inst)
+    monkeypatch.setattr(stt_mod, "DualRecognizer", lambda *_a, **_kw: stt_inst)
+    monkeypatch.setattr(tts_mod, "EnglishTts", lambda *_a, **_kw: tts_inst)
+    monkeypatch.setattr(speaker_mod, "WeSpeakerVerifier", lambda *_a, **_kw: FakeSpeaker())
+    monkeypatch.setattr(ipc_mod, "IpcServer", _FakeIpc)
+
+    rc = cli_mod.main(["run", "--models-dir", str(tmp_path)])
+    assert rc == 0
+    assert len(mic_holder) == 1
+    # Drained exactly 3 times: frame 1 (IDLE->LISTENING chime), frame 7 (Turn 1 TTS->follow-up),
+    # frame 13 (Turn 2 TTS->follow-up). Never drained during mid-utterance listening frames!
+    assert mic_holder[0].drain_calls == [1, 7, 13]
+    out = capsys.readouterr().out
+    assert "follow_up=6.0s" in out
+    assert "[follow-up]" in out

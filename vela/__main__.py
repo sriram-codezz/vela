@@ -206,6 +206,7 @@ def cmd_run(
     no_wake: bool,
     threshold: float | None,
     vad_threshold: float | None = None,
+    follow_up: float | None = None,
     echo: bool = False,
 ) -> int:
     from .audio.capture import MicStream
@@ -230,6 +231,8 @@ def cmd_run(
         cfg.setdefault("wake", {})["threshold"] = threshold
     if vad_threshold is not None:
         cfg.setdefault("vad", {})["speech_threshold"] = vad_threshold
+    if follow_up is not None:
+        cfg.setdefault("vad", {})["follow_up_s"] = max(0.0, float(follow_up))
     m_dir = models_dir or default_models_dir()
 
     plat = get_platform()
@@ -265,10 +268,12 @@ def cmd_run(
 
     def on_event(ev: ServiceEvent) -> None:
         if ev.type == "state":
-            print(f"\r\x1b[2K[{ev.state.value}]", flush=True)
+            label = "follow-up" if ev.payload.get("follow_up") else ev.state.value
+            print(f"\r\x1b[2K[{label}]", flush=True)
         elif ev.type == "transcript":
             if ev.payload.get("empty"):
-                print("\r\x1b[2K  (no speech heard)", flush=True)
+                msg = "(follow-up ended)" if ev.payload.get("follow_up") else "(no speech heard)"
+                print(f"\r\x1b[2K  {msg}", flush=True)
             else:
                 ta = _safe_str(ev.payload.get("ta", ""))
                 en = _safe_str(ev.payload.get("en", ""))
@@ -328,6 +333,11 @@ def cmd_run(
             f"Say 'Hey Jarvis' to wake "
             f"(wake_thr={service.wake_threshold:.2f}, vad_thr={service.vad_threshold:.2f})."
         )
+    if service.follow_up_s > 0:
+        print(
+            f"Follow-up listening active (follow_up={service.follow_up_s:.1f}s) — "
+            "speak again after a reply, or stay silent / say 'stop' to finish."
+        )
 
     try:
         import time
@@ -349,9 +359,17 @@ def cmd_run(
                     service.maybe_unload_idle()
                     continue
                 prev_state = service.state
-                service.feed_frame(frame)
+                reply = service.feed_frame(frame)
                 if prev_state == AssistantState.IDLE and service.state == AssistantState.LISTENING:
                     # Drop wake-chime audio captured while the blocking beep played.
+                    mic.drain()
+                    last_meter = 0.0
+                elif (
+                    reply is not None
+                    and service.state == AssistantState.LISTENING
+                    and service.in_follow_up
+                ):
+                    # Drop TTS reply audio so follow-up listening never hears Vela's own voice.
                     mic.drain()
                     last_meter = 0.0
                 elif (
@@ -386,13 +404,18 @@ def cmd_run(
                     if now - last_meter >= 0.1:
                         last_meter = now
                         rms = float(np.sqrt(np.mean(frame**2)))
+                        meter_label = (
+                            "follow-up"
+                            if service.state == AssistantState.LISTENING and service.in_follow_up
+                            else service.state.value
+                        )
                         line = _format_listening_meter(
                             rms,
                             service.last_vad_prob,
                             service.vad_threshold,
                             service.heard_speech,
                             service.listening_countdown_s,
-                            label=service.state.value,
+                            label=meter_label,
                         )
                         print(f"\r\x1b[2K{line}", end="", flush=True)
                 else:
@@ -438,6 +461,13 @@ def main(argv: list[str] | None = None) -> int:
         "--vad-threshold", type=float, default=None, help="VAD speech probability threshold"
     )
     p_run.add_argument(
+        "--follow-up",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="follow-up listening window after each command in seconds (0 disables)",
+    )
+    p_run.add_argument(
         "--echo",
         action="store_true",
         help="run in Phase 2 echo mode instead of executing Phase 3 commands",
@@ -462,6 +492,7 @@ def main(argv: list[str] | None = None) -> int:
             no_wake=args.no_wake,
             threshold=args.threshold,
             vad_threshold=args.vad_threshold,
+            follow_up=args.follow_up,
             echo=args.echo,
         )
     parser.print_help()
