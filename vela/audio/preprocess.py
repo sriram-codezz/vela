@@ -53,3 +53,47 @@ def clean_speech_audio(
             x = (x * gain).astype(np.float32)
 
     return np.ascontiguousarray(x, dtype=np.float32)
+
+
+class StreamingHighPass:
+    """First-order streaming high-pass filter (~130 Hz at 16 kHz for alpha=0.95).
+
+    Strips hardware DC offset and fan hum frame-by-frame before Silero VAD and
+    wake-word detection so room silence does not false-trigger VAD.
+    """
+
+    def __init__(self, alpha: float = 0.95) -> None:
+        self._alpha = float(alpha)
+        self._prev_x = 0.0
+        self._prev_y = 0.0
+
+    def reset(self) -> None:
+        self._prev_x = 0.0
+        self._prev_y = 0.0
+
+    def process(self, frame: np.ndarray) -> np.ndarray:
+        x = np.asarray(frame, dtype=np.float32).ravel()
+        if x.size == 0:
+            return x
+        out = np.empty_like(x)
+        a = self._alpha
+        px = self._prev_x
+        py = self._prev_y
+        for i in range(x.size):
+            xi = float(x[i])
+            py = a * (py + xi - px)
+            px = xi
+            out[i] = py
+        self._prev_x = px
+        self._prev_y = py
+        return out
+
+
+def resample_mono(audio: np.ndarray, src_rate: int, dst_rate: int = 16000) -> np.ndarray:
+    """Lightweight linear resampling for hardware mics that reject native 16 kHz."""
+    x = np.asarray(audio, dtype=np.float32).ravel()
+    if src_rate == dst_rate or x.size == 0:
+        return x
+    n_out = max(1, round(x.size * dst_rate / src_rate))
+    src_idx = np.linspace(0.0, max(0, x.size - 1), n_out, dtype=np.float32)
+    return np.interp(src_idx, np.arange(x.size, dtype=np.float32), x).astype(np.float32)

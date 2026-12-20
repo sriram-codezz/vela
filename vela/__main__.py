@@ -87,7 +87,7 @@ def cmd_run(
 
     def on_event(ev: ServiceEvent) -> None:
         if ev.type == "state":
-            print(f"[{ev.state.value}]", flush=True)
+            print(f"\r\x1b[2K[{ev.state.value}]", flush=True)
         elif ev.type == "transcript":
             if ev.payload.get("empty"):
                 print("  (no speech heard)", flush=True)
@@ -127,6 +127,12 @@ def cmd_run(
         print(f"Say 'Hey Jarvis' to wake (threshold={service.wake_threshold}).")
 
     try:
+        import time
+
+        import numpy as np
+
+        last_meter = 0.0
+        peak_wake = 0.0
         with MicStream(device=dev_arg) as mic:
             while True:
                 if no_wake and service.state == AssistantState.IDLE:
@@ -138,6 +144,24 @@ def cmd_run(
                     service.maybe_unload_idle()
                     continue
                 reply = service.feed_frame(frame)
+                if service.state == AssistantState.IDLE and not no_wake:
+                    if service.last_wake_score > peak_wake:
+                        peak_wake = service.last_wake_score
+                    now = time.monotonic()
+                    if now - last_meter >= 0.2:
+                        last_meter = now
+                        rms = float(np.sqrt(np.mean(frame**2)))
+                        bars = min(10, int(rms * 120))
+                        meter = "#" * bars + "." * (10 - bars)
+                        print(
+                            f"\r  [idle] mic [{meter}]  wake={service.last_wake_score:.2f} "
+                            f"(peak {peak_wake:.2f} / thr {service.wake_threshold:.2f})  "
+                            "Say 'Hey Jarvis' ",
+                            end="",
+                            flush=True,
+                        )
+                else:
+                    peak_wake = 0.0
                 if reply is not None:
                     # Drop audio captured while TTS was speaking so it cannot self-trigger.
                     mic.drain()
