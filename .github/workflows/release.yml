@@ -21,6 +21,12 @@ jobs:
           cache: pip
       - name: Install runtime and packaging dependencies
         run: python -m pip install -e ".[audio,speech,ui,windows]" pyinstaller pillow
+      - name: Ensure Inno Setup 6 is installed
+        shell: pwsh
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue) -and -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
       - name: Build single-package Windows installer
         shell: pwsh
         run: ./packaging/windows/build_installer.ps1

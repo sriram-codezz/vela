@@ -16,7 +16,7 @@
 ;   iscc /DOFFLINE_FULL /DModelsSourceDir="%LOCALAPPDATA%\vela\models" packaging\windows\vela.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.0.1"
+  #define MyAppVersion "0.1.0"
 #endif
 
 #define MyAppName "Vela"
