@@ -57,8 +57,48 @@ def default_connection_file() -> Path:
     return user_config_dir() / "service.json"
 
 
+def probe_service_status(
+    conn_file: Path | None = None, *, timeout: float = 0.5
+) -> dict[str, Any] | None:
+    """Return the parsed IPC status payload if a live Vela voice service responds, else None."""
+    target = Path(conn_file) if conn_file is not None else default_connection_file()
+    if not target.is_file():
+        return None
+
+    client: IpcClient | None = None
+    try:
+        client = IpcClient.from_connection_file(target, timeout=timeout)
+        first = client.read_message()
+        if first.get("type") == "error":
+            return None
+        client.send_command({"cmd": "status"})
+        for _ in range(8):
+            resp = client.read_message()
+            msg_type = resp.get("type")
+            if msg_type == "error":
+                return None
+            if msg_type in ("status", "ack"):
+                if not bool(resp.get("ok", True)):
+                    return None
+                return resp
+        return None
+    except (OSError, ValueError, KeyError, json.JSONDecodeError, ConnectionError):
+        return None
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except OSError:
+                pass
+
+
 def is_service_running(conn_file: Path | None = None, *, timeout: float = 0.5) -> bool:
     """Return True if a live Vela voice service responds cleanly to `{"cmd": "status"}`."""
+    return probe_service_status(conn_file, timeout=timeout) is not None
+
+
+def trigger_service_wake(conn_file: Path | None = None, *, timeout: float = 0.5) -> bool:
+    """Send `{"cmd": "trigger_wake"}` to an already-running Vela voice service over IPC."""
     target = Path(conn_file) if conn_file is not None else default_connection_file()
     if not target.is_file():
         return False
@@ -69,14 +109,14 @@ def is_service_running(conn_file: Path | None = None, *, timeout: float = 0.5) -
         first = client.read_message()
         if first.get("type") == "error":
             return False
-        client.send_command({"cmd": "status"})
+        client.send_command({"cmd": "trigger_wake"})
         for _ in range(8):
             resp = client.read_message()
             msg_type = resp.get("type")
             if msg_type == "error":
                 return False
-            if msg_type in ("status", "ack"):
-                return bool(resp.get("ok", True))
+            if msg_type == "ack" and resp.get("cmd") in (None, "trigger_wake"):
+                return bool(resp.get("ok", False))
         return False
     except (OSError, ValueError, KeyError, json.JSONDecodeError, ConnectionError):
         return False
@@ -171,10 +211,23 @@ def start_app(
     open_wizard: bool = False,
     open_settings: bool = False,
     *,
+    start_in_tray: bool = False,
     connection_file: Path | None = None,
     wait_s: float = 4.0,
 ) -> int:
-    """Ensure the voice service is running, then launch the tray + orb UI."""
+    """Ensure the voice service is running, then launch the tray + orb UI.
+
+    When launched manually (`start_in_tray=False`) while the voice service and a
+    UI client are already running, sends `{"cmd": "trigger_wake"}` over IPC so
+    the existing orb visibly opens instead of spawning a duplicate tray instance.
+    """
+    if not open_wizard and not open_settings:
+        status = probe_service_status(connection_file)
+        if status is not None and int(status.get("clients", 0)) > 1:
+            if not start_in_tray:
+                trigger_service_wake(connection_file)
+            return 0
+
     service_ok = ensure_service_running(connection_file, wait_s=wait_s)
     should_open_wizard = open_wizard or (not service_ok and needs_first_run_setup())
     from vela.ui.app import run_ui
@@ -183,5 +236,6 @@ def start_app(
         demo=False,
         open_wizard=should_open_wizard,
         open_settings=open_settings,
+        start_in_tray=start_in_tray,
         connection_file=connection_file,
     )

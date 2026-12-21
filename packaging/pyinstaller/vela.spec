@@ -111,6 +111,35 @@ a_service = Analysis(  # noqa: F821
     noarchive=False,
 )
 
+# On Linux, strip host core system libraries so PyInstaller never bundles
+# newer runner glibc-bound libs (e.g. GLIBC 2.43) that fail on Mint / Ubuntu 22.04+.
+LINUX_SYSTEM_LIB_PREFIXES = (
+    "libglib-2.0.so",
+    "libgobject-2.0.so",
+    "libgio-2.0.so",
+    "libgmodule-2.0.so",
+    "libgthread-2.0.so",
+    "liblcms2.so",
+    "libtinfo.so",
+    "libstdc++.so",
+    "libgcc_s.so",
+    "libfontconfig.so",
+    "libfreetype.so",
+)
+
+
+def _strip_linux_system_libs(binaries):
+    return [
+        entry
+        for entry in binaries
+        if not Path(entry[0]).name.startswith(LINUX_SYSTEM_LIB_PREFIXES)
+    ]
+
+
+if sys.platform.startswith("linux"):
+    a_vela.binaries[:] = _strip_linux_system_libs(a_vela.binaries)
+    a_service.binaries[:] = _strip_linux_system_libs(a_service.binaries)
+
 MERGE(  # noqa: F821
     (a_vela, "vela", "vela"),
     (a_service, "vela-service", "vela-service"),

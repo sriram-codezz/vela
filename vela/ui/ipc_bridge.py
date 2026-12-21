@@ -122,6 +122,15 @@ def parse_ipc_message(msg: dict[str, Any]) -> UiUpdate:
             raw=dict(msg),
         )
 
+    if msg_type == "warning":
+        warn = data.get("message") or msg.get("message") or "Warning"
+        return UiUpdate(
+            kind="warning",
+            state=state,
+            error_message=str(warn),
+            raw=dict(msg),
+        )
+
     if msg_type in ("confirmation", "status", "ack", "route", "ignored"):
         return UiUpdate(kind=msg_type, state=state, raw=dict(msg))
 
@@ -293,7 +302,7 @@ def ui_signal_actions(update: UiUpdate) -> list[tuple[str, tuple[Any, ...]]]:
                 actions.append(("confirmation_requested", (update.reply_text,)))
             else:
                 actions.append(("reply_received", (update.reply_text,)))
-    elif update.kind == "error":
+    elif update.kind in ("error", "warning"):
         if update.error_message:
             actions.append(("error_received", (update.error_message,)))
     return actions
