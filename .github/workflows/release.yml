@@ -46,10 +46,7 @@ jobs:
           python-version: "3.12"
           cache: pip
       - name: Install runtime and packaging dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libxcb-cursor0
-          python -m pip install -e ".[audio,speech,ui]" pyinstaller
+        run: python -m pip install -e ".[audio,speech,ui]" pyinstaller
       - name: Freeze standalone binary and build .deb
         run: |
           pyinstaller --noconfirm packaging/pyinstaller/vela.spec

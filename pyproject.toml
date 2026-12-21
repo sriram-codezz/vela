@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vela"
-version = "0.1.0"
+version = "0.1.1"
 description = "Offline-first Tamil + English voice assistant for Windows and Linux"
 readme = "README.md"
 license = { text = "MIT" }

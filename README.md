@@ -113,7 +113,7 @@ Vela runs as **two decoupled processes** talking over authenticated local loopba
 | **Phase 1** | ONNX model registry, 30-sentence benchmark, Whisper-base.en + IndicConformer + 120 Hz HPF | **Done** |
 | **Phase 2** | Background voice service, wake word, Silero VAD, dual-STT, Piper TTS, local IPC | **Done** |
 | **Phase 3** | Offline English/Tanglish command router, skills, safety gate, WeSpeaker owner voiceprint, follow-up listening | **Done** |
-| **Phase 4** | Monochrome plasma orb PySide6 UI, tray, Settings, First-Run Setup Wizard, login autostart, Windows & Linux installers, GitHub Releases updater | **Done (`v0.1.0`)** |
+| **Phase 4** | Monochrome plasma orb PySide6 UI, tray, Settings, First-Run Setup Wizard, login autostart, Windows & Linux installers, GitHub Releases updater | **Done (`v0.1.1`)** |
 | **Phase 5** | Local (`llama-server` / Ollama) & optional cloud LLM, Open-Meteo weather, encrypted *"remember that…"* owner memory | *Next* |
 | **v1.1** | Custom commercially safe **"Hey Vela"** wake word, whistle wake-up, full Wayland support | *Planned* |
 
