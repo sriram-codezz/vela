@@ -242,6 +242,24 @@ def test_parse_ipc_message_all_event_types():
     assert auth_err.kind == "error"
     assert auth_err.error_message == "unauthorized"
 
+    # warning (e.g. muted mic while idle) routes to error_received on UI
+    warn = parse_ipc_message(
+        {
+            "type": "warning",
+            "state": "idle",
+            "payload": {
+                "code": "mic_muted",
+                "message": (
+                    "Your microphone appears muted. Unmute it so Vela can hear 'Hey Jarvis'."
+                ),
+            },
+        }
+    )
+    assert warn.kind == "warning"
+    assert warn.state == AssistantState.IDLE
+    assert "muted" in warn.error_message
+    assert ui_signal_actions(warn) == [("error_received", (warn.error_message,))]
+
     # unknown / malformed
     unk = parse_ipc_message({"type": "mystery", "state": "bogus"})
     assert unk.kind == "unknown"
@@ -649,6 +667,141 @@ def test_vela_ui_prints_install_hint_when_pyside6_missing(monkeypatch, capsys):
     # Also verify CLI subcommand parsing routes `vela ui --demo` cleanly.
     rc_cli = cli_mod.main(["ui", "--demo"])
     assert rc_cli == 1
+
+
+def test_cli_ui_tray_flag_and_manual_launch_orb_lifecycle(monkeypatch):
+    ui_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(ui_app, "run_ui", lambda **kw: ui_calls.append(kw) or 0)
+
+    assert cli_mod.main(["ui"]) == 0
+    assert cli_mod.main(["ui", "--tray"]) == 0
+    assert cli_mod.main(["ui", "--hidden"]) == 0
+    assert cli_mod.main(["ui", "--demo"]) == 0
+    assert cli_mod.main(["ui", "--wizard"]) == 0
+    assert cli_mod.main(["ui", "--settings"]) == 0
+
+    assert ui_calls == [
+        {"demo": False, "open_wizard": False, "open_settings": False, "start_in_tray": False},
+        {"demo": False, "open_wizard": False, "open_settings": False, "start_in_tray": True},
+        {"demo": False, "open_wizard": False, "open_settings": False, "start_in_tray": True},
+        {"demo": True, "open_wizard": False, "open_settings": False, "start_in_tray": False},
+        {"demo": False, "open_wizard": True, "open_settings": False, "start_in_tray": False},
+        {"demo": False, "open_wizard": False, "open_settings": True, "start_in_tray": False},
+    ]
+
+    # Manual launch lifecycle: opens orb visibly, sends trigger_wake on connect, ignores initial
+    # IDLE snapshot, and dissolves on subsequent IDLE (or after 10s fallback timeout).
+    class _FakeOverlay:
+        def __init__(self) -> None:
+            self.is_dissolving = False
+            self.show_calls = 0
+            self.hide_calls = 0
+            self.dissolve_calls = 0
+
+        def set_state(self, state: AssistantState, *, follow_up: bool = False) -> None:  # noqa: ARG002
+            pass
+
+        def show_orb(self) -> None:
+            self.show_calls += 1
+            self.is_dissolving = False
+
+        def dissolve_and_hide(self) -> None:
+            self.dissolve_calls += 1
+            self.is_dissolving = True
+
+        def hide_orb(self) -> None:
+            self.hide_calls += 1
+            self.is_dissolving = False
+
+    class _FakeTray:
+        def __init__(self) -> None:
+            self.connected: list[bool] = []
+            self.orb_visible: bool | None = None
+
+        def set_connected(self, connected: bool) -> None:
+            self.connected.append(connected)
+
+        def set_orb_visible(self, visible: bool) -> None:
+            self.orb_visible = visible
+
+        def set_state(self, state: AssistantState, *, follow_up: bool = False) -> None:  # noqa: ARG002
+            pass
+
+    class _FakeBridge:
+        def __init__(self) -> None:
+            self.is_connected = True
+            self.wake_calls = 0
+            self.commands: list[dict[str, Any]] = []
+
+        def trigger_wake(self) -> bool:
+            self.wake_calls += 1
+            return True
+
+        def send_command(self, cmd: dict[str, Any]) -> bool:
+            self.commands.append(cmd)
+            return True
+
+    ov = _FakeOverlay()
+    tray = _FakeTray()
+    bridge = _FakeBridge()
+    ctrl = ui_app.OrbLifecycleController(
+        overlay=ov,
+        tray=tray,
+        bridge=bridge,
+        demo=False,
+        start_visible=True,
+    )
+    ctrl.start()
+    assert ctrl.orb_visible is True
+    assert ov.show_calls == 1
+
+    # Initial IDLE arriving on connect must NOT dissolve before wake activates.
+    ctrl.on_state(AssistantState.IDLE, False)
+    assert ov.dissolve_calls == 0
+
+    # Connecting triggers wake exactly once.
+    ctrl.on_connected(True)
+    ctrl.on_connected(True)
+    assert bridge.wake_calls == 1
+    assert tray.connected == [True, True]
+
+    # Service wakes -> LISTENING; later 10s silence -> IDLE dissolves orb cleanly.
+    ctrl.on_state(AssistantState.LISTENING, False)
+    assert ov.dissolve_calls == 0
+    ctrl.on_state(AssistantState.IDLE, False)
+    assert ov.dissolve_calls == 1
+
+    # Fallback timeout: if service never leaves IDLE, 10s timer still dissolves the orb.
+    ov2 = _FakeOverlay()
+    tray2 = _FakeTray()
+    ctrl2 = ui_app.OrbLifecycleController(
+        overlay=ov2,
+        tray=tray2,
+        bridge=None,
+        demo=False,
+        start_visible=True,
+    )
+    ctrl2.start()
+    assert ctrl2.orb_visible is True
+    ctrl2.on_initial_wake_timeout()
+    assert ov2.dissolve_calls == 1
+
+    # Tray mode (start_visible=False): stays hidden and never sends trigger_wake on connect.
+    ov3 = _FakeOverlay()
+    tray3 = _FakeTray()
+    bridge3 = _FakeBridge()
+    ctrl3 = ui_app.OrbLifecycleController(
+        overlay=ov3,
+        tray=tray3,
+        bridge=bridge3,
+        demo=False,
+        start_visible=False,
+    )
+    ctrl3.start()
+    ctrl3.on_connected(True)
+    assert ctrl3.orb_visible is False
+    assert ov3.show_calls == 0
+    assert bridge3.wake_calls == 0
 
 
 def test_linux_xcb_cursor_preflight_check_and_friendly_error(monkeypatch, capsys, tmp_path: Path):

@@ -1311,3 +1311,57 @@ def test_handle_ipc_command_dismiss_exits_listening_follow_up_and_confirming_to_
     assert svc3.state == AssistantState.IDLE
     assert safety3.has_pending is False
     assert not any(name == "power" for name, _ in plat3.calls)
+
+
+def test_muted_mic_dead_silence_emits_warning_and_notifies_once_per_episode():
+    from vela.service.loop import MUTED_MIC_WARNING_MESSAGE
+
+    plat = FakePlatform()
+    events: list[ServiceEvent] = []
+    svc = VoiceService(
+        platform=plat,
+        wake=FakeWake([]),
+        vad=FakeVad([]),
+        stt=SequenceStt([]),
+        tts=FakeTts(),
+        play_audio=lambda _w, _s: None,
+        config=_base_config(),
+        on_event=events.append,
+    )
+
+    # Normal room noise (even very quiet, > 1e-6) must NEVER trigger a muted-mic warning.
+    for _ in range(120):
+        assert svc.feed_frame(_frame(2e-6)) is None
+    assert not any(e.type == "warning" for e in events)
+    assert not any(name == "notify" for name, _ in plat.calls)
+
+    # 93 dead-silent frames = 2.976 s (< 3.0 s) -> still no warning.
+    for _ in range(93):
+        assert svc.feed_frame(_frame(0.0)) is None
+    assert not any(e.type == "warning" for e in events)
+    assert not any(name == "notify" for name, _ in plat.calls)
+
+    # 94th dead-silent frame = 3.008 s (>= 3.0 s) -> emits IPC warning AND desktop notification.
+    assert svc.feed_frame(_frame(0.0)) is None
+    warn_events = [e for e in events if e.type == "warning"]
+    notify_calls = [args for name, args in plat.calls if name == "notify"]
+    assert len(warn_events) == 1
+    assert warn_events[0].state == AssistantState.IDLE
+    assert warn_events[0].payload["code"] == "mic_muted"
+    assert warn_events[0].payload["message"] == MUTED_MIC_WARNING_MESSAGE
+    assert notify_calls == [("Vela", MUTED_MIC_WARNING_MESSAGE)]
+
+    # Continued dead silence during the same mute episode is throttled (no repeated spam).
+    for _ in range(150):
+        assert svc.feed_frame(_frame(0.0)) is None
+    assert len([e for e in events if e.type == "warning"]) == 1
+    assert len([args for name, args in plat.calls if name == "notify"]) == 1
+
+    # Unmuting (any frame with max_abs >= 1e-6) resets the episode.
+    assert svc.feed_frame(_frame(1e-4)) is None
+
+    # A brand-new mute episode (>= 3.0 s of dead silence) warns once again.
+    for _ in range(94):
+        assert svc.feed_frame(_frame(0.0)) is None
+    assert len([e for e in events if e.type == "warning"]) == 2
+    assert len([args for name, args in plat.calls if name == "notify"]) == 2

@@ -55,6 +55,11 @@ class IpcServer:
     def token(self) -> str:
         return self._token
 
+    @property
+    def client_count(self) -> int:
+        with self._lock:
+            return len(self._clients)
+
     def start(self) -> int:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -151,6 +156,13 @@ class IpcServer:
                     resp = self._on_command(msg)
                 else:
                     resp = {"type": "ack", "state": self._current_state.value}
+                if (
+                    isinstance(resp, dict)
+                    and resp.get("type") in ("status", "ack")
+                    and msg.get("cmd") == "status"
+                    and "clients" not in resp
+                ):
+                    resp = {**resp, "clients": self.client_count}
                 conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
         except (OSError, ValueError, json.JSONDecodeError):
             pass

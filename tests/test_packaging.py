@@ -75,6 +75,64 @@ def test_pyinstaller_spec_excludes_torch_and_bundles_required_assets() -> None:
     assert 'name="vela-service"' in source
 
 
+def test_release_workflow_pins_linux_build_to_ubuntu_22_04() -> None:
+    wf_path = REPO_ROOT / ".github" / "workflows" / "release.yml"
+    assert wf_path.is_file()
+    lines = wf_path.read_text(encoding="utf-8").splitlines()
+
+    in_build_linux = False
+    linux_runs_on: str | None = None
+    for line in lines:
+        stripped = line.strip()
+        if line.startswith("  ") and not line.startswith("    ") and stripped.endswith(":"):
+            in_build_linux = stripped == "build-linux:"
+            continue
+        if in_build_linux and stripped.startswith("runs-on:"):
+            linux_runs_on = stripped.split(":", 1)[1].strip()
+            break
+
+    assert linux_runs_on == "ubuntu-22.04", (
+        f"release.yml build-linux must pin runs-on to ubuntu-22.04 (got {linux_runs_on!r})"
+    )
+
+
+def test_pyinstaller_spec_strips_linux_host_system_libs() -> None:
+    spec_path = PYINSTALLER_DIR / "vela.spec"
+    source = spec_path.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(spec_path))
+
+    stripped_prefixes: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "LINUX_SYSTEM_LIB_PREFIXES":
+                    if isinstance(node.value, (ast.List, ast.Tuple)):
+                        for elt in node.value.elts:
+                            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                                stripped_prefixes.add(elt.value)
+
+    for required_lib in (
+        "libglib-2.0.so",
+        "libgobject-2.0.so",
+        "libgio-2.0.so",
+        "libgmodule-2.0.so",
+        "libgthread-2.0.so",
+        "liblcms2.so",
+        "libtinfo.so",
+        "libstdc++.so",
+        "libgcc_s.so",
+        "libfontconfig.so",
+        "libfreetype.so",
+    ):
+        assert required_lib in stripped_prefixes, (
+            f"vela.spec must strip Linux host system library {required_lib!r}"
+        )
+
+    assert 'sys.platform.startswith("linux")' in source
+    assert "a_vela.binaries" in source
+    assert "a_service.binaries" in source
+
+
 def test_pyinstaller_entrypoints_exist_and_parse() -> None:
     for filename, expected_cmd in (
         ("entry_vela.py", "start"),
@@ -98,6 +156,12 @@ def test_windows_inno_setup_script_rules_and_offline_full() -> None:
     assert "Start Vela at Windows login" in text
     assert r'Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"' in text
     assert "Root: HKCU;" in text
+    reg_run_lines = [
+        line
+        for line in text.splitlines()
+        if r'Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"' in line
+    ]
+    assert reg_run_lines and "start --tray" in reg_run_lines[0]
     # Autostart task must be enabled by default (not unchecked)
     autostart_lines = [line for line in text.splitlines() if 'Name: "autostart"' in line]
     assert autostart_lines and "unchecked" not in autostart_lines[0]
@@ -149,7 +213,12 @@ def test_linux_desktop_and_autostart_templates() -> None:
         ):
             assert required in text, f"{filename} missing {required}"
 
+    app_text = (LINUX_DIR / "vela.desktop.in").read_text(encoding="utf-8")
+    assert "Exec=@VELA_EXEC@ start\n" in app_text
+    assert "--tray" not in app_text
+
     autostart_text = (LINUX_DIR / "vela-ui-autostart.desktop.in").read_text(encoding="utf-8")
+    assert "Exec=@VELA_EXEC@ start --tray" in autostart_text
     assert "X-GNOME-Autostart-enabled=true" in autostart_text
 
 

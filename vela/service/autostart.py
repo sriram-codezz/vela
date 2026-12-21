@@ -5,7 +5,7 @@ Supports:
   XDG desktop autostart (`~/.config/autostart/vela-ui.desktop`), and application menu
   entry (`~/.local/share/applications/vela.desktop`).
 - Windows: per-user `HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run` value
-  `"Vela"` pointing to `"<pythonw.exe>" -m vela start`.
+  `"Vela"` pointing to `"<pythonw.exe>" -m vela start --tray`.
 
 All filesystem paths, subprocess runners, and registry access are injectable so unit
 tests never mutate the real OS, systemd, `~/.config`, or Windows Registry.
@@ -154,7 +154,7 @@ def render_systemd_unit(python_exe: str | Path) -> str:
 
 def render_autostart_desktop(python_exe: str | Path, *, icon: str | Path | None = None) -> str:
     """Render `~/.config/autostart/vela-ui.desktop` content."""
-    exec_cmd = _format_posix_exec(python_exe, "-m", "vela", "ui")
+    exec_cmd = _format_posix_exec(python_exe, "-m", "vela", "ui", "--tray")
     icon_val = str(icon) if icon is not None else default_icon_ref()
     return (
         "[Desktop Entry]\n"
@@ -206,9 +206,9 @@ def render_windows_run_command(
     """Render the `HKCU\\...\\Run\\Vela` command string for frozen `.exe` or `pythonw.exe`."""
     raw_exe = Path(python_exe) if python_exe is not None else Path(sys.executable)
     if is_frozen_executable(raw_exe, frozen=frozen):
-        return f'"{raw_exe}" start'
+        return f'"{raw_exe}" start --tray'
     exe = resolve_pythonw(raw_exe)
-    return f'"{exe}" -m vela start'
+    return f'"{exe}" -m vela start --tray'
 
 
 def _linux_paths(

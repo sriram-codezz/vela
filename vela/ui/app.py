@@ -95,23 +95,47 @@ class OrbLifecycleController:
         tray: Any,
         bridge: Any | None = None,
         demo: bool = False,
+        start_visible: bool = False,
     ) -> None:
         self._overlay = overlay
         self._tray = tray
         self._bridge = bridge
         self._demo = bool(demo)
+        self._start_visible = bool(start_visible)
+        self._awaiting_initial_wake: bool = bool(start_visible) and not bool(demo)
+        self._initial_wake_sent: bool = False
         self.orb_visible: bool = False
 
     def set_bridge(self, bridge: Any | None) -> None:
         self._bridge = bridge
 
     def start(self) -> None:
-        """Show orb immediately in `--demo`; start hidden in tray (0% CPU) in normal mode."""
-        if self._demo:
+        """Show orb immediately in `--demo` or manual launch; hide in tray when `--tray`."""
+        if self._demo or self._start_visible:
             self.show_orb()
         else:
             self.orb_visible = False
             self._tray.set_orb_visible(False)
+
+    def on_connected(self, connected: bool) -> None:
+        """Forward IPC connection state and trigger initial wake on manual launch."""
+        self._tray.set_connected(connected)
+        if (
+            connected
+            and self._awaiting_initial_wake
+            and not self._initial_wake_sent
+            and self._bridge is not None
+        ):
+            self._initial_wake_sent = True
+            self._bridge.trigger_wake()
+
+    def on_initial_wake_timeout(self) -> None:
+        """Auto-hide after 10 s if a manual launch never transitioned into an active state."""
+        if not self._awaiting_initial_wake:
+            return
+        self._awaiting_initial_wake = False
+        if self.orb_visible:
+            self._overlay.dissolve_and_hide()
 
     def show_orb(self) -> None:
         self.orb_visible = True
@@ -135,6 +159,7 @@ class OrbLifecycleController:
 
     def on_dismiss(self) -> None:
         """Handle Esc / close button: notify voice service (if connected) and hide to tray."""
+        self._awaiting_initial_wake = False
         if self._bridge is not None and getattr(self._bridge, "is_connected", False):
             self._bridge.send_command({"cmd": "dismiss"})
         self.hide_orb()
@@ -143,6 +168,11 @@ class OrbLifecycleController:
         """Sync overlay + tray with service state and auto-show / dissolve in normal mode."""
         self._overlay.set_state(state, follow_up=follow_up)
         self._tray.set_state(state, follow_up=follow_up)
+        if self._awaiting_initial_wake:
+            if state != AssistantState.IDLE:
+                self._awaiting_initial_wake = False
+            else:
+                return
         action = orb_visibility_action(
             state,
             currently_visible=self.orb_visible,
@@ -160,6 +190,7 @@ def run_ui(
     open_wizard: bool = False,
     open_settings: bool = False,
     *,
+    start_in_tray: bool = False,
     connection_file: Path | None = None,
 ) -> int:
     """Launch the separate-process PySide6 tray + monochrome orb overlay app."""
@@ -192,7 +223,13 @@ def run_ui(
     overlay = OrbOverlay()
     tray = VelaTrayIcon()
 
-    lifecycle = OrbLifecycleController(overlay=overlay, tray=tray, demo=demo)
+    start_visible = (not demo) and (not start_in_tray) and (not open_wizard) and (not open_settings)
+    lifecycle = OrbLifecycleController(
+        overlay=overlay,
+        tray=tray,
+        demo=demo,
+        start_visible=start_visible,
+    )
     active_dialogs: dict[str, Any] = {"settings": None, "wizard": None}
 
     def _open_settings() -> None:
@@ -321,7 +358,7 @@ def run_ui(
         bridge.transcript_received.connect(overlay.set_transcript)
         bridge.reply_received.connect(overlay.set_reply)
         bridge.error_received.connect(overlay.set_error)
-        bridge.connected_changed.connect(tray.set_connected)
+        bridge.connected_changed.connect(lifecycle.on_connected)
 
         def _on_wake() -> None:
             lifecycle.show_orb()
@@ -348,6 +385,8 @@ def run_ui(
     if QSystemTrayIcon.isSystemTrayAvailable():
         tray.show()
     lifecycle.start()
+    if start_visible:
+        QTimer.singleShot(10_000, lifecycle.on_initial_wake_timeout)
 
     if open_wizard:
         QTimer.singleShot(0, _open_wizard)

@@ -36,6 +36,12 @@ _NO_VOICEPRINT_REPLY = (
     "No owner voiceprint is enrolled. Run vela enroll before running risky commands."
 )
 
+MUTED_MIC_EPS = 1e-6
+MUTED_MIC_DURATION_S = 3.0
+MUTED_MIC_WARNING_MESSAGE = (
+    "Your microphone appears muted. Unmute it so Vela can hear 'Hey Jarvis'."
+)
+
 _FOLLOW_UP_DISMISS_PHRASES = frozenset(
     {
         "stop",
@@ -157,6 +163,9 @@ class VoiceService:
 
         self.wake_threshold = float(wake_cfg.get("threshold", 0.35))
         self.pause_media = bool(audio_cfg.get("pause_media_while_listening", True))
+        self.muted_mic_warn_s = max(
+            0.0, float(audio_cfg.get("muted_mic_warn_s", MUTED_MIC_DURATION_S))
+        )
         self.unload_after_idle_s = float(speech_cfg.get("unload_after_idle_s", 180))
         self.follow_up_s = max(0.0, float(vad_cfg.get("follow_up_s", 0.0)))
         self.no_speech_timeout_s = max(0.0, float(vad_cfg.get("no_speech_timeout_s", 5.0)))
@@ -176,6 +185,8 @@ class VoiceService:
         self._last_activity = self._clock()
         self._wake_beep = make_beep()
         self._audio_level_frame_counter = 0
+        self._dead_silent_s: float = 0.0
+        self._mic_muted_warned: bool = False
         self._pending_wake = threading.Event()
         self._pending_dismiss = threading.Event()
 
@@ -234,6 +245,7 @@ class VoiceService:
                 "ok": True,
                 "state": self.state.value,
                 "in_follow_up": self.in_follow_up,
+                "clients": self._ipc.client_count if self._ipc is not None else 0,
             }
         if action == "trigger_wake":
             if self.state != AssistantState.IDLE:
@@ -509,6 +521,30 @@ class VoiceService:
                 self._finish_turn()
         return reply
 
+    def _track_muted_mic(self, frame_512: np.ndarray, *, allow_warn: bool) -> None:
+        """Detect continuously dead-silent mic frames while idle (warn once per mute episode)."""
+        arr = np.asarray(frame_512, dtype=np.float32)
+        max_abs = float(np.max(np.abs(arr))) if arr.size else 0.0
+        if max_abs < MUTED_MIC_EPS:
+            if not allow_warn or self.muted_mic_warn_s <= 0.0:
+                return
+            frame_dur_s = (arr.size / 16000.0) if arr.size else (512 / 16000.0)
+            self._dead_silent_s += frame_dur_s
+            if not self._mic_muted_warned and self._dead_silent_s >= self.muted_mic_warn_s:
+                self._mic_muted_warned = True
+                self._emit(
+                    "warning",
+                    code="mic_muted",
+                    message=MUTED_MIC_WARNING_MESSAGE,
+                )
+                try:
+                    self._platform.notify("Vela", MUTED_MIC_WARNING_MESSAGE)
+                except Exception:  # noqa: BLE001
+                    pass
+        else:
+            self._dead_silent_s = 0.0
+            self._mic_muted_warned = False
+
     def feed_frame(self, frame_512: np.ndarray) -> str | None:
         """Process one 512-sample (32 ms) 16 kHz float32 mic frame.
 
@@ -523,14 +559,17 @@ class VoiceService:
             score = self._wake.feed(frame_512)
             self.last_wake_score = score
             if score >= self.wake_threshold:
+                self._track_muted_mic(frame_512, allow_warn=False)
                 self.trigger_wake()
                 return None
+            self._track_muted_mic(frame_512, allow_warn=True)
             self.maybe_unload_idle()
             return None
 
         if self.state in (AssistantState.LISTENING, AssistantState.CONFIRMING):
             if self.consume_pending_dismiss():
                 return None
+            self._track_muted_mic(frame_512, allow_warn=False)
             if self._audio_level_frame_counter % 2 == 0:
                 rms = float(np.sqrt(np.mean(np.square(np.asarray(frame_512, dtype=np.float32)))))
                 level = min(1.0, max(0.0, rms * 10.0))

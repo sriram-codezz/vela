@@ -281,6 +281,12 @@ def cmd_run(
                 print(f"\r\x1b[2K  TA: {ta}\n  EN: {en}  ({lat:.2f}s)", flush=True)
         elif ev.type == "reply":
             print(f"\r\x1b[2K  Vela: {_safe_str(ev.payload.get('text', ''))}", flush=True)
+        elif ev.type == "warning":
+            print(
+                f"\r\x1b[2K  WARNING: {_safe_str(ev.payload.get('message', ''))}",
+                file=sys.stderr,
+                flush=True,
+            )
         elif ev.type == "error":
             print(
                 f"\r\x1b[2K  ERROR: {_safe_str(ev.payload.get('message', ''))}",
@@ -453,16 +459,17 @@ def cmd_ui(
     demo: bool = False,
     wizard: bool = False,
     settings: bool = False,
+    tray: bool = False,
 ) -> int:
     from .ui.app import run_ui
 
-    return run_ui(demo=demo, open_wizard=wizard, open_settings=settings)
+    return run_ui(demo=demo, open_wizard=wizard, open_settings=settings, start_in_tray=tray)
 
 
-def cmd_start(*, wizard: bool = False, settings: bool = False) -> int:
+def cmd_start(*, wizard: bool = False, settings: bool = False, tray: bool = False) -> int:
     from .service.launcher import start_app
 
-    return start_app(open_wizard=wizard, open_settings=settings)
+    return start_app(open_wizard=wizard, open_settings=settings, start_in_tray=tray)
 
 
 def cmd_autostart(action: str) -> int:
@@ -577,6 +584,13 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="open the Settings dialog on launch",
     )
+    p_ui.add_argument(
+        "--tray",
+        "--hidden",
+        action="store_true",
+        dest="tray",
+        help="start hidden in the system tray until wake word",
+    )
 
     p_start = sub.add_parser(
         "start",
@@ -591,6 +605,13 @@ def main(argv: list[str] | None = None) -> int:
         "--settings",
         action="store_true",
         help="open the Settings dialog on launch",
+    )
+    p_start.add_argument(
+        "--tray",
+        "--hidden",
+        action="store_true",
+        dest="tray",
+        help="start silently hidden in the system tray (used by login autostart)",
     )
 
     p_autostart = sub.add_parser(
@@ -641,9 +662,9 @@ def main(argv: list[str] | None = None) -> int:
             echo=args.echo,
         )
     if args.cmd == "ui":
-        return cmd_ui(demo=args.demo, wizard=args.wizard, settings=args.settings)
+        return cmd_ui(demo=args.demo, wizard=args.wizard, settings=args.settings, tray=args.tray)
     if args.cmd == "start":
-        return cmd_start(wizard=args.wizard, settings=args.settings)
+        return cmd_start(wizard=args.wizard, settings=args.settings, tray=args.tray)
     if args.cmd == "autostart":
         return cmd_autostart(args.action)
     if args.cmd == "update":

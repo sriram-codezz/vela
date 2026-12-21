@@ -29,12 +29,14 @@ from vela.service.autostart import (
     render_windows_run_command,
     resolve_pythonw,
 )
-from vela.service.ipc import IpcServer
+from vela.service.ipc import IpcClient, IpcServer
 from vela.service.launcher import (
     build_service_command,
     ensure_service_running,
     is_service_running,
+    probe_service_status,
     start_app,
+    trigger_service_wake,
 )
 from vela.ui import settings as settings_mod
 
@@ -106,13 +108,14 @@ def test_linux_autostart_enable_status_disable(tmp_path: Path):
     assert "WantedBy=default.target" in unit_text
 
     ui_desktop = autostart_file.read_text(encoding="utf-8")
-    assert f"Exec={py_exe} -m vela ui" in ui_desktop
+    assert f"Exec={py_exe} -m vela ui --tray" in ui_desktop
     assert "X-GNOME-Autostart-enabled=true" in ui_desktop
     assert "Terminal=false" in ui_desktop
 
     menu_desktop = app_menu_file.read_text(encoding="utf-8")
     assert "Name=Vela" in menu_desktop
-    assert f"Exec={py_exe} -m vela start" in menu_desktop
+    assert f"Exec={py_exe} -m vela start\n" in menu_desktop
+    assert "--tray" not in menu_desktop
     assert f"Icon={icon_svg}" in menu_desktop
 
     assert ["systemctl", "--user", "daemon-reload"] in calls
@@ -211,7 +214,7 @@ def test_windows_autostart_uses_pythonw_and_fake_registry(tmp_path: Path):
     assert st_on.platform == "windows"
 
     val = reg.get_value(WINDOWS_RUN_KEY, WINDOWS_RUN_VALUE)
-    assert val == f'"{pyw_exe}" -m vela start'
+    assert val == f'"{pyw_exe}" -m vela start --tray'
 
     st_check = autostart_status(platform="win32", registry=reg)
     assert st_check.enabled is True
@@ -237,7 +240,7 @@ def test_windows_autostart_falls_back_to_python_exe_when_pythonw_absent(tmp_path
     assert resolve_pythonw(py_exe) == py_exe
 
     enable_autostart(platform="windows", python_exe=py_exe, registry=reg)
-    assert reg.get_value(WINDOWS_RUN_KEY, WINDOWS_RUN_VALUE) == f'"{py_exe}" -m vela start'
+    assert reg.get_value(WINDOWS_RUN_KEY, WINDOWS_RUN_VALUE) == f'"{py_exe}" -m vela start --tray'
 
 
 # ---------------------------------------------------------------------------
@@ -363,7 +366,7 @@ def test_ensure_service_running_windows_prefers_pythonw_and_times_out_cleanly(tm
 
 
 def test_start_app_ensures_service_then_launches_ui(monkeypatch, tmp_path: Path):
-    calls: list[tuple[str, Any]] = []
+    calls: list[tuple[Any, ...]] = []
     conn_file = tmp_path / "service.json"
 
     def fake_ensure(cf: Path | None = None, *, wait_s: float = 4.0, **_kw: Any) -> bool:
@@ -375,9 +378,10 @@ def test_start_app_ensures_service_then_launches_ui(monkeypatch, tmp_path: Path)
         open_wizard: bool = False,
         open_settings: bool = False,
         *,
+        start_in_tray: bool = False,
         connection_file: Path | None = None,
     ) -> int:
-        calls.append(("run_ui", demo, open_wizard, open_settings, connection_file))
+        calls.append(("run_ui", demo, open_wizard, open_settings, start_in_tray, connection_file))
         return 0
 
     import vela.service.launcher as launcher_mod
@@ -390,8 +394,86 @@ def test_start_app_ensures_service_then_launches_ui(monkeypatch, tmp_path: Path)
     assert rc == 0
     assert calls == [
         ("ensure", conn_file, 1.5),
-        ("run_ui", False, True, False, conn_file),
+        ("run_ui", False, True, False, False, conn_file),
     ]
+
+    # Login autostart passes start_in_tray=True through to run_ui.
+    calls.clear()
+    rc_tray = start_app(start_in_tray=True, connection_file=conn_file, wait_s=1.0)
+    assert rc_tray == 0
+    assert calls == [
+        ("ensure", conn_file, 1.0),
+        ("run_ui", False, False, False, True, conn_file),
+    ]
+
+
+def test_start_app_wakes_already_running_ui_over_ipc_without_spawning_duplicate(
+    monkeypatch, tmp_path: Path
+):
+    conn_file = tmp_path / "service.json"
+    commands_seen: list[dict[str, Any]] = []
+
+    def on_cmd(msg: dict[str, Any]) -> dict[str, Any]:
+        commands_seen.append(msg)
+        if msg.get("cmd") == "status":
+            return {"type": "status", "ok": True, "state": "idle", "in_follow_up": False}
+        if msg.get("cmd") == "trigger_wake":
+            return {"type": "ack", "cmd": "trigger_wake", "ok": True, "queued": True}
+        return {"type": "error", "ok": False, "error": "unknown"}
+
+    server = IpcServer(conn_file, on_command=on_cmd)
+    server.start()
+
+    import vela.service.launcher as launcher_mod
+    import vela.ui.app as app_mod
+
+    ui_calls: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(
+        app_mod,
+        "run_ui",
+        lambda **kw: ui_calls.append(("run_ui", kw)) or 0,
+    )
+    monkeypatch.setattr(
+        launcher_mod,
+        "ensure_service_running",
+        lambda *_a, **_kw: True,
+    )
+
+    try:
+        # Without an existing UI client, status reports clients == 1 -> launches UI visibly.
+        st_alone = probe_service_status(conn_file, timeout=0.5)
+        assert st_alone is not None
+        assert st_alone["clients"] == 1
+        assert start_app(start_in_tray=False, connection_file=conn_file) == 0
+        assert len(ui_calls) == 1
+        assert ui_calls[0][1]["start_in_tray"] is False
+
+        # Connect a persistent UI client -> server now has an active UI (clients == 2 on probe).
+        ui_client = IpcClient.from_connection_file(conn_file, timeout=1.0)
+        try:
+            _initial = ui_client.read_message()
+            commands_seen.clear()
+            ui_calls.clear()
+
+            # Manual app-menu click (start_in_tray=False) triggers wake on existing UI & exits 0.
+            assert start_app(start_in_tray=False, connection_file=conn_file) == 0
+            assert ui_calls == []
+            assert {"cmd": "trigger_wake"} in commands_seen
+
+            # Redundant autostart (start_in_tray=True) exits 0 without waking or duplicating UI.
+            commands_seen.clear()
+            assert start_app(start_in_tray=True, connection_file=conn_file) == 0
+            assert ui_calls == []
+            assert {"cmd": "trigger_wake"} not in commands_seen
+
+            # Direct trigger_service_wake helper returns True on ack ok=True.
+            assert trigger_service_wake(conn_file, timeout=0.5) is True
+        finally:
+            ui_client.close()
+    finally:
+        server.stop()
+
+    assert trigger_service_wake(conn_file, timeout=0.2) is False
 
 
 # ---------------------------------------------------------------------------
@@ -403,18 +485,25 @@ def test_cli_start_and_autostart_subcommands(monkeypatch, capsys):
     import vela.service.autostart as auto_mod
     import vela.service.launcher as launcher_mod
 
-    start_calls: list[tuple[bool, bool]] = []
+    start_calls: list[tuple[bool, bool, bool]] = []
     monkeypatch.setattr(
         launcher_mod,
         "start_app",
-        lambda *, open_wizard=False, open_settings=False: (
-            start_calls.append((open_wizard, open_settings)) or 0
+        lambda *, open_wizard=False, open_settings=False, start_in_tray=False: (
+            start_calls.append((open_wizard, open_settings, start_in_tray)) or 0
         ),
     )
 
     assert cli_mod.main(["start"]) == 0
     assert cli_mod.main(["start", "--wizard", "--settings"]) == 0
-    assert start_calls == [(False, False), (True, True)]
+    assert cli_mod.main(["start", "--tray"]) == 0
+    assert cli_mod.main(["start", "--hidden"]) == 0
+    assert start_calls == [
+        (False, False, False),
+        (True, True, False),
+        (False, False, True),
+        (False, False, True),
+    ]
 
     auto_calls: list[str] = []
     monkeypatch.setattr(
@@ -564,9 +653,9 @@ def test_frozen_windows_exe_autostart_and_service_commands(tmp_path: Path):
     vela_exe.write_bytes(b"MZ")
     service_exe.write_bytes(b"MZ")
 
-    # Frozen autostart registers `"<path>\vela.exe" start`, never `-m vela start`
+    # Frozen autostart registers `"<path>\vela.exe" start --tray`, never `-m vela start`
     reg_cmd = render_windows_run_command(vela_exe)
-    assert reg_cmd == f'"{vela_exe}" start'
+    assert reg_cmd == f'"{vela_exe}" start --tray'
     assert "-m vela" not in reg_cmd
 
     # Frozen launcher spawns sibling `vela-service.exe` directly
